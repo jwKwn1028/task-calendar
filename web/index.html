@@ -1,0 +1,65 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>task-calendar</title>
+<link rel="stylesheet" href="/assets/style.css">
+<!-- The token rides a data attribute, not an inline script: the CSP this is
+     served under forbids inline script, which is what keeps a stray injected
+     string from ever executing here. -->
+<body data-token="__TOKEN__">
+<div id="app">
+  <header>
+    <h1>task-calendar</h1>
+    <button id="prev" title="Previous week (h)">←</button>
+    <button id="today" title="This week (t)">today</button>
+    <button id="next" title="Next week (l)">→</button>
+    <span id="range"></span>
+    <span id="state"></span>
+    <button id="refresh" title="Reload from task (r)">reload</button>
+  </header>
+
+  <aside id="side">
+    <h2>backlog — undated</h2>
+    <div id="backlog"></div>
+  </aside>
+
+  <main id="grid"></main>
+</div>
+
+<!-- inert as well as aria-hidden: the closed panel is only slid off-screen,
+     so without it Tab walks into a form nobody can see. -->
+<section id="panel" role="dialog" aria-labelledby="panel-title"
+         aria-hidden="true" inert>
+  <h2 id="panel-title">task</h2>
+  <label for="f-desc">description</label>
+  <textarea id="f-desc"></textarea>
+  <label for="f-project">project</label>
+  <input id="f-project" autocomplete="off">
+  <label for="f-tags">tags — space separated</label>
+  <input id="f-tags" autocomplete="off">
+  <label for="f-priority">priority</label>
+  <select id="f-priority">
+    <option value="">none</option>
+    <option value="H">H</option>
+    <option value="M">M</option>
+    <option value="L">L</option>
+  </select>
+  <label for="f-scheduled">scheduled</label>
+  <input id="f-scheduled" type="datetime-local" step="60">
+  <label for="f-due">due</label>
+  <input id="f-due" type="datetime-local" step="60">
+  <label for="f-remind">remind — e.g. 1d,2,30m</label>
+  <input id="f-remind" autocomplete="off">
+  <div class="row">
+    <button class="go" id="save">save</button>
+    <button id="close">close</button>
+  </div>
+  <div class="row">
+    <button id="done">complete</button>
+    <button class="danger" id="drop">delete</button>
+  </div>
+</section>
+
+<div id="hint">drag to move · drag the bottom edge to set due · drag empty space to create · click to edit</div>
+
+<script src="/assets/app.js"></script>

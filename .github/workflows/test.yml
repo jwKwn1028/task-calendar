@@ -1,0 +1,22 @@
+# The suite mocks the `task` CLI, so nothing here needs Taskwarrior installed
+# and nothing reads a real database.
+name: test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The server parses
+        run: python3 -m py_compile task-calendar
+
+      - name: The page script parses
+        run: node --check web/app.js
+
+      - name: The suite
+        run: bash tests/test-task-calendar.sh

@@ -1,0 +1,5 @@
+__pycache__/
+*.py[cod]
+
+# Generated from README.md, which is the source.
+README.pdf
