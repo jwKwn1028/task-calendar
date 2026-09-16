@@ -15,8 +15,8 @@ jobs:
       - name: The server parses
         run: python3 -m py_compile task-calendar
 
-      - name: The page script parses
-        run: node --check web/app.js
-
-      - name: The suite
+      - name: The server suite
         run: bash tests/test-task-calendar.sh
+
+      - name: The page suite
+        run: node --test tests/test-web.mjs

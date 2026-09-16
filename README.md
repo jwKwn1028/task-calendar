@@ -110,7 +110,8 @@ scheduled cyan, `+next` green, priority H outlined.
 ## Tests
 
 ```sh
-bash tests/test-task-calendar.sh
+bash tests/test-task-calendar.sh   # the server
+node --test tests/test-web.mjs     # the page
 ```
 
 A mock `task` on `PATH` records every argv it is handed; the suite drives the
@@ -122,6 +123,15 @@ refused before it can become an argument. It also covers the read window —
 that a task outside it is withheld, that the undated backlog is not — and that a
 newline in a description survives as a space rather than gluing two words
 together.
+
+The page suite runs `web/app.js` itself, inside a `vm` context against a fake
+document just large enough for it, so the tests drive the shipped file rather
+than a copy of its logic. It covers lane allocation, which day a block is
+anchored to and how it is clipped to that column, the theme's precedence, the
+keyboard path onto the grid, and the gestures — that a drag writes the time it
+was dropped at, that a cancelled one writes nothing, and that the 15-second poll
+cannot rebuild the grid under a drag in flight. It needs node; the program
+itself does not.
 
 Fixtures are invented tasks. Nothing here reads your real database.
 
