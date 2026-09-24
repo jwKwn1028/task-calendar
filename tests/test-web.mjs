@@ -52,6 +52,7 @@ function makeNode(tagName = "div") {
     textContent: "",
     value: "",
     disabled: false,
+    open: false,
     tabIndex: -1,
     scrollTop: 0,
     isConnected: true,
@@ -99,6 +100,14 @@ function makeNode(tagName = "div") {
     releasePointerCapture() {},
     hasPointerCapture() { return false; },
     focus() { focused = node; },
+    showModal() {
+      node.open = true;
+      node.setAttribute("open", "");
+    },
+    close() {
+      node.open = false;
+      node.removeAttribute("open");
+    },
     getBoundingClientRect() { return { top: 0, left: 0, right: 1000, bottom: 0 }; },
     contains(other) { return other === node || descendants(node).includes(other); },
     closest(selector) {
@@ -131,23 +140,42 @@ body.dataset.token = "test-token";
 
 // Every request the page would make, in order.
 const sent = [];
+const failingFetch = () => Promise.reject(new Error("the page must not reach the network here"));
+let fetchImpl = failingFetch;
+const documentListeners = {};
+const windowListeners = {};
+const sessionSent = [];
+const timeouts = new Map();
+let timerId = 0;
+let sessionFetchImpl = () => new Promise(() => {});
 
 const context = vm.createContext({
   console,
+  window: {
+    addEventListener(name, fn) { (windowListeners[name] ||= []).push(fn); },
+  },
   document: {
     body,
     createElement: (tag) => makeNode(tag),
     getElementById: element,
-    addEventListener() {},
+    addEventListener(name, fn) { (documentListeners[name] ||= []).push(fn); },
   },
   fetch(path, init = {}) {
+    if (path === "/api/session") {
+      sessionSent.push(init);
+      return sessionFetchImpl(path, init);
+    }
     sent.push({ path, method: init.method || "GET",
-                body: init.body ? JSON.parse(init.body) : null });
-    return Promise.reject(new Error("the page must not reach the network here"));
+                body: init.body ? JSON.parse(init.body) : null,
+                signal: init.signal });
+    return fetchImpl(path, init);
   },
+  AbortController,
   // The 15-second poll would otherwise hold the process open for ever.
   setInterval: () => 0,
   clearInterval: () => {},
+  setTimeout(fn) { const id = ++timerId; timeouts.set(id, fn); return id; },
+  clearTimeout(id) { timeouts.delete(id); },
   confirm: () => true,
 });
 
@@ -156,7 +184,7 @@ vm.runInContext(readFileSync(join(ROOT, "web/app.js"), "utf8"), context,
 
 const { lanes, spanOf, dayOf, classesFor, startOfWeek, addDays, sameDay, snap,
         iso, weekWindow, absorb, showWeek, openPanel, closePanel,
-        beginMove } = context;
+        beginMove, newTask } = context;
 
 const grid = element("grid");
 const panel = element("panel");
@@ -169,6 +197,14 @@ const own = (list) => Array.from(list);
 
 const MONDAY = new Date(2026, 8, 7);            // 7 September 2026, a Monday
 const NOW = "2026-09-07T09:00:00+09:00";
+
+const response = (data) => ({ ok: true, statusText: "OK", json: async () => data });
+const turn = () => new Promise((resolve) => setImmediate(resolve));
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+}
 
 function task(fields) {
   return {
@@ -392,6 +428,14 @@ test("undated pending tasks land in the backlog", () => {
   const chips = element("backlog").children;
   assert.equal(chips.length, 1);
   assert.equal(chips[0].querySelectorAll(".meta")[0].textContent, "home +next");
+  assert.equal(element("backlog-title").textContent, "backlog — undated (1)");
+});
+
+test("a truncated backlog says how many tasks are hidden", () => {
+  show([], { backlog: [task({ description: "visible" })] });
+  absorb({ tasks: [], backlog: [task({ description: "visible" })], now: NOW,
+           backlogTotal: 125, backlogTruncated: true });
+  assert.equal(element("backlog-title").textContent, "backlog — undated (1 of 125)");
 });
 
 // --- reachable without a pointer --------------------------------------------
@@ -414,17 +458,31 @@ test("Enter on a focused block opens it", () => {
   block.listeners.keydown[0]({ key: "Enter",
                                preventDefault() { defaultPrevented = true; } });
   assert.ok(defaultPrevented, "Space would scroll the page otherwise");
-  assert.ok(panel.classList.contains("open"));
+  assert.ok(panel.open);
   assert.equal(element("f-desc").value, "seminar");
 });
 
-test("the closed panel leaves the tab order, and says so", () => {
+test("the editor uses native modal open and close behavior", () => {
   openPanel(task({ description: "seminar" }));
-  assert.equal(panel.getAttribute("inert"), null);
-  assert.equal(panel.getAttribute("aria-hidden"), "false");
+  assert.equal(panel.open, true);
+  assert.equal(panel.getAttribute("open"), "");
   closePanel();
-  assert.equal(panel.getAttribute("inert"), "");
-  assert.equal(panel.getAttribute("aria-hidden"), "true");
+  assert.equal(panel.open, false);
+  assert.equal(panel.getAttribute("open"), null);
+});
+
+test("the new-task control opens an empty editor without a pointer gesture", () => {
+  closePanel();
+  element("new").onclick();
+  assert.equal(panel.open, true);
+  assert.equal(element("panel-title").textContent, "new task");
+  assert.equal(element("f-desc").value, "");
+  assert.equal(element("done").disabled, true);
+  closePanel();
+
+  documentListeners.keydown[0]({ key: "n", target: body, preventDefault() {} });
+  assert.equal(panel.open, true, "the n shortcut also opens the editor");
+  closePanel();
 });
 
 test("closing the panel hands focus back to whatever opened it", () => {
@@ -434,6 +492,66 @@ test("closing the panel hands focus back to whatever opened it", () => {
   assert.equal(focused, element("f-desc"), "the panel takes focus when it opens");
   closePanel();
   assert.equal(focused, block);
+});
+
+// --- asynchronous request ordering -----------------------------------------
+
+test("an older week response cannot overwrite a newer navigation", async () => {
+  const pending = [];
+  fetchImpl = () => {
+    const request = deferred();
+    pending.push(request);
+    return request.promise;
+  };
+  sent.length = 0;
+  try {
+    showWeek(MONDAY);
+    const followingMonday = addDays(MONDAY, 7);
+    showWeek(followingMonday);
+    assert.equal(pending.length, 2);
+
+    const current = task({ description: "current week",
+                           scheduled: "2026-09-14T09:00:00+09:00" });
+    pending[1].resolve(response({ tasks: [current], backlog: [],
+                                  backlogTotal: 0, backlogTruncated: false,
+                                  now: "2026-09-14T08:00:00+09:00" }));
+    await turn();
+    assert.equal(blocksIn(0)[0].querySelector(".what").textContent, "current week");
+
+    const stale = task({ description: "stale week",
+                         scheduled: "2026-09-07T09:00:00+09:00" });
+    pending[0].resolve(response({ tasks: [stale], backlog: [],
+                                  backlogTotal: 0, backlogTruncated: false,
+                                  now: NOW }));
+    await turn();
+    assert.equal(blocksIn(0)[0].querySelector(".what").textContent, "current week");
+  } finally {
+    fetchImpl = failingFetch;
+  }
+});
+
+test("double save sends only one create while the first write is pending", async () => {
+  const request = deferred();
+  fetchImpl = () => request.promise;
+  sent.length = 0;
+  closePanel();
+  newTask();
+  element("f-desc").value = "one task";
+  try {
+    const first = element("save").onclick();
+    const second = element("save").onclick();
+    assert.equal(sent.filter((call) => call.method === "POST").length, 1);
+    assert.equal(element("save").disabled, true);
+
+    request.resolve(response({ tasks: [], backlog: [], backlogTotal: 0,
+                                backlogTruncated: false, now: NOW }));
+    await Promise.all([first, second]);
+    assert.equal(panel.open, false);
+    assert.equal(element("save").disabled, false);
+  } finally {
+    fetchImpl = failingFetch;
+    if (panel.open) closePanel();
+  }
 });
 
 // --- gestures ---------------------------------------------------------------
@@ -456,7 +574,7 @@ function showDraggable(fields) {
   return block;
 }
 
-test("a drag that lands writes the time it was dropped at", () => {
+test("a drag that lands writes the time it was dropped at", async () => {
   const block = showDraggable({ scheduled: "2026-09-07T09:00:00+09:00",
                                 due: "2026-09-07T10:00:00+09:00" });
   drag(block, { dy: HOUR_PX });                  // exactly one hour down
@@ -466,15 +584,17 @@ test("a drag that lands writes the time it was dropped at", () => {
                /^\/api\/task\/11111111-1111-4111-8111-111111111111\?from=/);
   assert.deepEqual(sent[0].body, { scheduled: "2026-09-07T10:00:00",
                                    due: "2026-09-07T11:00:00" });
+  await turn();
 });
 
-test("a drag carries the read window, so the reply matches the screen", () => {
+test("a drag carries the read window, so the reply matches the screen", async () => {
   const block = showDraggable({ scheduled: "2026-09-07T09:00:00+09:00" });
   drag(block, { dy: HOUR_PX });
   assert.ok(sent[0].path.endsWith("?from=2026-09-06&to=2026-09-14"));
+  await turn();
 });
 
-test("the poll cannot rebuild the grid under a drag in flight", () => {
+test("the poll cannot rebuild the grid under a drag in flight", async () => {
   const block = showDraggable({ scheduled: "2026-09-07T09:00:00+09:00" });
   const event = { button: 0, pointerId: 1, clientX: 10, clientY: 100,
                   target: block, stopPropagation() {}, preventDefault() {} };
@@ -491,6 +611,7 @@ test("the poll cannot rebuild the grid under a drag in flight", () => {
   absorb({ tasks: [], backlog: [], now: NOW });
   assert.notEqual(grid.children[0], before,
                   "and the grid has to come back to life once the drag ends");
+  await turn();
 });
 
 test("a cancelled drag writes nothing and puts the block back", () => {
@@ -513,5 +634,338 @@ test("a click that does not move opens the block instead of moving it", () => {
   closePanel();
   drag(block, { dy: 1 });                        // under the 3px threshold
   assert.equal(sent.length, 0);
-  assert.ok(panel.classList.contains("open"));
+  assert.ok(panel.open);
+});
+
+// --- recurring tasks ----------------------------------------------------------
+
+const SERIES = "33333333-3333-4333-8333-333333333333";
+const OCCURRENCE = "44444444-4444-4444-8444-444444444444";
+
+// The shapes the server sends: the template itself, one occurrence it has
+// created, and one it has not created yet, projected onto Wednesday the 9th.
+const template = (fields = {}) => task({
+  uuid: SERIES, description: "team sync", status: "recurring", recur: "weekly",
+  series: SERIES, due: "2026-09-02T10:00:00+09:00", ...fields,
+});
+const occurrence = (fields = {}) => task({
+  uuid: OCCURRENCE, description: "team sync", recur: "weekly", series: SERIES,
+  due: "2026-09-09T10:00:00+09:00", ...fields,
+});
+const projection = (fields = {}) => task({
+  uuid: SERIES, description: "team sync", recur: "weekly", series: SERIES,
+  virtual: true, due: "2026-09-09T10:00:00+09:00", ...fields,
+});
+
+function showSeries(tasks, series = [template()]) {
+  showWeek(MONDAY);
+  absorb({ tasks, backlog: [], now: NOW, series });
+  sent.length = 0;
+}
+
+// Every write succeeds, answered as the server would, with an empty week.
+function answering() {
+  fetchImpl = async () => response({ tasks: [], backlog: [], series: [],
+                                     backlogTotal: 0, backlogTruncated: false,
+                                     now: NOW });
+}
+const posted = () => sent.filter((call) => call.method === "POST");
+const typeRepeat = (value) => {
+  context.setRepeat(value);
+  element("f-recur").listeners.input[0]();
+};
+
+test("a projected occurrence is marked, and has nothing to drag", () => {
+  showSeries([projection()]);
+  const block = blocksIn(2)[0];
+  assert.ok(block.classList.contains("virtual"));
+  assert.equal(block.querySelector(".when").textContent, "↻ 09:30–10:00");
+  assert.equal(block.querySelectorAll(".grip").length, 0);
+  assert.equal((block.listeners.pointerdown || []).length, 0,
+               "Taskwarrior has not created it, so there is no task to move");
+});
+
+test("a projected occurrence opens the series it comes from", () => {
+  showSeries([projection()]);
+  closePanel();
+  blocksIn(2)[0].onclick();
+  assert.ok(panel.open);
+  assert.equal(element("panel-title").textContent, "series ↻ weekly");
+  assert.equal(element("f-due-label").textContent, "first due");
+  assert.equal(element("f-due").value, "2026-09-02T10:00",
+               "the series' own start, not the projection's");
+  assert.equal(element("f-scheduled").disabled, true);
+  assert.equal(element("f-recur").disabled, false);
+  assert.equal(element("f-until").disabled, false);
+  assert.equal(element("done").disabled, true, "a series cannot be completed");
+  assert.equal(element("drop").disabled, true);
+  assert.equal(element("series-row").hidden, false);
+  assert.equal(element("edit-series").hidden, true);
+  closePanel();
+});
+
+test("a series save sends only what was changed, to the series", async () => {
+  showSeries([projection()]);
+  closePanel();
+  blocksIn(2)[0].onclick();
+  element("f-project").value = "home";
+  typeRepeat("2w");
+  answering();
+  try {
+    await element("save").onclick();
+    assert.equal(posted().length, 1);
+    assert.equal(posted()[0].path.split("?")[0], `/api/task/${SERIES}/series`);
+    assert.deepEqual(posted()[0].body, { project: "home", recur: "2w" });
+    assert.equal(panel.open, false);
+  } finally {
+    fetchImpl = failingFetch;
+    if (panel.open) closePanel();
+  }
+});
+
+test("a series saved unchanged makes no request", async () => {
+  showSeries([projection()]);
+  closePanel();
+  blocksIn(2)[0].onclick();
+  await element("save").onclick();
+  assert.equal(posted().length, 0);
+  assert.equal(panel.open, false);
+});
+
+test("an occurrence edits itself alone and keeps its series' period", async () => {
+  showSeries([occurrence()]);
+  closePanel();
+  const block = blocksIn(2)[0];
+  assert.equal(block.querySelector(".when").textContent, "↻ 09:30–10:00");
+  assert.ok(!block.classList.contains("virtual"));
+  block.listeners.keydown[0]({ key: "Enter", preventDefault() {} });
+  assert.equal(element("panel-title").textContent, "occurrence ↻ weekly");
+  assert.equal(element("f-recur").value, "weekly");
+  assert.equal(element("f-recur").disabled, true);
+  assert.equal(element("f-until").disabled, true);
+  assert.equal(element("f-scheduled").disabled, true);
+  assert.equal(element("done").disabled, false);
+  assert.equal(element("edit-series").hidden, false);
+
+  element("f-desc").value = "team sync, room 2";
+  answering();
+  try {
+    await element("save").onclick();
+    assert.equal(posted()[0].path.split("?")[0], `/api/task/${OCCURRENCE}`);
+    assert.deepEqual(Object.keys(posted()[0].body).sort(),
+                     ["description", "due", "priority", "project", "remind", "tags"]);
+  } finally {
+    fetchImpl = failingFetch;
+    if (panel.open) closePanel();
+  }
+});
+
+test("dragging an occurrence moves its due alone", async () => {
+  const block = showDraggable({ uuid: OCCURRENCE, recur: "weekly", series: SERIES,
+                                due: "2026-09-07T10:00:00+09:00" });
+  drag(block, { dy: HOUR_PX });
+  assert.deepEqual(sent[0].body, { due: "2026-09-07T11:00:00" });
+  await turn();
+});
+
+test("edit series turns an occurrence's editor to its series", () => {
+  showSeries([occurrence()]);
+  openPanel(occurrence());
+  element("edit-series").onclick();
+  assert.equal(element("panel-title").textContent, "series ↻ weekly");
+  assert.equal(element("f-due").value, "2026-09-02T10:00");
+  assert.equal(element("f-recur").disabled, false);
+  closePanel();
+});
+
+test("delete series names the template, whichever occurrence asked", async () => {
+  showSeries([occurrence()]);
+  openPanel(occurrence());
+  answering();
+  try {
+    await element("drop-series").onclick();
+    assert.equal(posted().length, 1);
+    assert.equal(posted()[0].path.split("?")[0], `/api/task/${SERIES}/delete-series`);
+    assert.equal(posted()[0].body, null);
+    assert.equal(panel.open, false);
+  } finally {
+    fetchImpl = failingFetch;
+    if (panel.open) closePanel();
+  }
+});
+
+test("an occurrence whose series is gone offers no series controls", () => {
+  showSeries([occurrence()], []);
+  openPanel(occurrence());
+  assert.equal(element("series-row").hidden, true);
+  closePanel();
+});
+
+test("repeat takes scheduled away while it is set, and gives it back", () => {
+  closePanel();
+  openPanel(task({ uuid: null, scheduled: "2026-09-07T09:00:00+09:00",
+                   due: "2026-09-07T10:00:00+09:00" }));
+  assert.equal(element("f-until").disabled, true, "until means nothing alone");
+  typeRepeat("weekly");
+  assert.equal(element("f-scheduled").value, "");
+  assert.equal(element("f-scheduled").disabled, true);
+  assert.equal(element("f-until").disabled, false);
+  assert.match(element("f-note").textContent, /30-minute block/);
+  typeRepeat("");
+  assert.equal(element("f-scheduled").value, "2026-09-07T09:00");
+  assert.equal(element("f-scheduled").disabled, false);
+  closePanel();
+});
+
+test("a new series is created with its period and end, and no scheduled", async () => {
+  closePanel();
+  newTask();
+  element("f-desc").value = "team sync";
+  element("f-due").value = "2026-09-07T10:00";
+  typeRepeat("weekly");
+  element("f-until").value = "2026-12-31T00:00";
+  answering();
+  try {
+    await element("save").onclick();
+    assert.equal(posted()[0].path.split("?")[0], "/api/tasks");
+    assert.deepEqual(posted()[0].body, {
+      description: "team sync", project: "", tags: [], priority: "",
+      due: "2026-09-07T10:00:00", remind: "", scheduled: "",
+      recur: "weekly", until: "2026-12-31T00:00:00",
+    });
+  } finally {
+    fetchImpl = failingFetch;
+    if (panel.open) closePanel();
+  }
+});
+
+test("a series without a due is caught before any request", async () => {
+  closePanel();
+  sent.length = 0;
+  newTask();
+  element("f-desc").value = "team sync";
+  typeRepeat("weekly");
+  await element("save").onclick();
+  assert.equal(posted().length, 0);
+  assert.ok(panel.open);
+  assert.match(element("state").textContent, /needs a due date/);
+  closePanel();
+});
+
+test("a plain task opened after a series gets its scheduled field back", () => {
+  showSeries([projection()]);
+  closePanel();
+  blocksIn(2)[0].onclick();
+  closePanel();
+  openPanel(task({ scheduled: "2026-09-07T09:00:00+09:00" }));
+  assert.equal(element("f-scheduled").disabled, false);
+  assert.equal(element("f-scheduled").value, "2026-09-07T09:00");
+  assert.equal(element("series-row").hidden, true);
+  closePanel();
+});
+
+test("custom intervals show readable controls and save Taskwarrior periods", async () => {
+  newTask();
+  element("f-desc").value = "Water plants";
+  element("f-due").value = "2026-09-08T10:00";
+  element("f-recur").value = "custom";
+  element("f-repeat-count").value = "3";
+  element("f-repeat-unit").value = "d";
+  element("f-repeat-count").listeners.input[0]();
+  assert.equal(element("repeat-custom").hidden, false);
+  assert.equal(element("scheduled-row").hidden, true);
+  assert.equal(element("f-due-label").textContent, "first due");
+  assert.match(element("repeat-summary").textContent, /Every 3 days.*No end date/);
+  answering();
+  try {
+    await element("save").onclick();
+    assert.equal(posted().at(-1).body.recur, "3d");
+  } finally {
+    fetchImpl = failingFetch;
+    closePanel();
+  }
+});
+
+test("opening existing custom and alias periods preserves unchanged series", async () => {
+  for (const period of ["2w", "1y", "annual", "fortnight", "semiannual", "P1W"]) {
+    sent.length = 0;
+    openPanel(template({ recur: period }));
+    assert.equal(context.repeatValue(), period);
+    assert.equal(element("repeat-none").disabled, true);
+    if (period === "2w") {
+      assert.equal(element("f-repeat-count").value, "2");
+      assert.equal(element("f-repeat-unit").value, "w");
+    }
+    await element("save").onclick();
+    assert.equal(posted().length, 0, period);
+    assert.equal(panel.open, false);
+  }
+});
+
+test("invalid custom intervals stay in the editor without posting", async () => {
+  newTask();
+  element("f-desc").value = "Water plants";
+  element("f-due").value = "2026-09-08T10:00";
+  element("f-recur").value = "custom";
+  for (const value of ["", "0", "-1", "1.5", "1000"]) {
+    sent.length = 0;
+    element("f-repeat-count").value = value;
+    await element("save").onclick();
+    assert.equal(posted().length, 0);
+    assert.equal(panel.open, true);
+    assert.equal(element("f-error").hidden, false);
+    assert.equal(focused, element("f-repeat-count"));
+  }
+  closePanel();
+});
+
+test("last due cannot precede first due, and turning repeat off restores scheduled", async () => {
+  newTask();
+  sent.length = 0;
+  element("f-desc").value = "team sync";
+  element("f-scheduled").value = "2026-09-07T09:00";
+  element("f-due").value = "2026-09-07T10:00";
+  typeRepeat("weekly");
+  element("f-until").value = "2026-09-06T10:00";
+  await element("save").onclick();
+  assert.equal(posted().length, 0);
+  assert.match(element("f-error").textContent, /on or after/);
+  typeRepeat("");
+  assert.equal(element("scheduled-row").hidden, false);
+  assert.equal(element("f-scheduled").value, "2026-09-07T09:00");
+  assert.equal(element("repeat-end").hidden, true);
+  assert.equal(element("repeat-summary").textContent, "");
+  closePanel();
+});
+
+test("page closure aborts its session; restoring a page creates just one connection", async () => {
+  assert.equal(sessionSent.length, 1);
+  assert.equal(sessionSent[0].headers["X-Task-Calendar-Token"], "test-token");
+  windowListeners.pagehide[0]();
+  assert.equal(sessionSent[0].signal.aborted, true);
+  assert.equal(timeouts.size, 0);
+  windowListeners.pageshow[0]();
+  windowListeners.pageshow[0]();
+  assert.equal(sessionSent.length, 2);
+  assert.equal(sessionSent[1].signal.aborted, false);
+  windowListeners.pagehide[0]();
+});
+
+test("a dropped session retries, but navigation cancels the retry", async () => {
+  sessionFetchImpl = async () => ({ ok: true, body: { getReader: () => ({
+    read: async () => ({ done: true }), releaseLock() {},
+  }) } });
+  windowListeners.pageshow[0]();
+  await turn();
+  assert.equal(timeouts.size, 1);
+  const retry = [...timeouts.values()][0];
+  timeouts.clear();
+  const before = sessionSent.length;
+  retry();
+  await turn();
+  assert.equal(sessionSent.length, before + 1);
+  assert.equal(timeouts.size, 1);
+  windowListeners.pagehide[0]();
+  assert.equal(timeouts.size, 0);
+  sessionFetchImpl = () => new Promise(() => {});
 });

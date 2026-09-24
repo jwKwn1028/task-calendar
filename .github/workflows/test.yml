@@ -6,17 +6,64 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
-  test:
+  lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      # Pinned: a new release must not fail a commit that changed nothing.
+      - name: Install ruff
+        run: pip install ruff==0.15.22
+
+      # Rules and target live in pyproject.toml; `github` annotates the diff.
+      - name: Lint
+        run: ruff check --output-format github .
+
+  server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.x"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
       - name: The server parses
-        run: python3 -m py_compile task-calendar
+        run: python3 -m py_compile task-calendar task_calendar.py
+
+      - name: Server unit tests
+        run: python3 -m unittest discover -s tests -p 'test_*.py'
 
       - name: The server suite
         run: bash tests/test-task-calendar.sh
+
+  page:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ["20", "lts/*"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
 
       - name: The page suite
         run: node --test tests/test-web.mjs

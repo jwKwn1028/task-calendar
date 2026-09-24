@@ -1,15 +1,19 @@
-/* TokyoNight Storm in 24-bit. The semantics -- which state gets red, which
-   gets yellow -- are ported rule-for-rule from ~/.config/task/tokyonight-storm.theme
+/* TokyoNight Storm from the local Helix palette. State colors are ported
+   rule-for-rule from ~/.config/task/tokyonight-storm.theme
    so a task reads the same here as in `task next`. */
 :root {
-  --bg: #24283b;
+  color-scheme: dark;
+  --bg: #292d3e;
   --bg-dark: #1d202f;
-  --bg-high: #292e42;
-  --line: #2f344c;
+  --bg-high: #363d5c;
+  --line: #343a55;
   --fg: #c0caf5;
   --fg-dim: #a9b1d6;
-  --muted: #565f89;
+  --muted: #737aa2;
   --edge: #414868;
+  --focus: #2e3c64;
+  --selection: #3d59a1;
+  --highlight: #29a4bd;
 
   --red: #f7768e;
   --orange: #ff9e64;
@@ -26,6 +30,11 @@
 }
 
 * { box-sizing: border-box; }
+::selection { color: var(--fg); background: var(--selection); }
+
+/* An author display rule -- .row is flex -- would otherwise beat the
+   attribute's own display: none. */
+[hidden] { display: none !important; }
 
 html, body {
   height: 100%;
@@ -46,7 +55,10 @@ button {
   cursor: pointer;
 }
 button:hover { color: var(--fg); border-color: var(--blue); }
+button:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
 button:active { background: var(--edge); }
+button:disabled { opacity: 0.55; cursor: not-allowed; }
+button:disabled:hover { color: var(--fg-dim); border-color: var(--edge); }
 
 /* --- frame --------------------------------------------------------------- */
 
@@ -65,7 +77,8 @@ header {
   gap: 0.6rem;
   padding: 0.5rem 0.8rem;
   background: var(--bg-dark);
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--edge);
+  box-shadow: inset 0 2px var(--highlight);
 }
 header h1 {
   font-size: 13px;
@@ -77,6 +90,8 @@ header h1 {
 #range { color: var(--fg-dim); margin-right: auto; }
 #state { color: var(--muted); font-size: 12px; }
 #state.error { color: var(--red); }
+#new { color: var(--cyan); border-color: var(--highlight); background: var(--focus); }
+#today { color: var(--blue); }
 
 /* --- backlog ------------------------------------------------------------- */
 
@@ -91,7 +106,7 @@ header h1 {
   font-size: 11px;
   text-transform: uppercase;
   letter-spacing: 0.1em;
-  color: var(--muted);
+  color: var(--magenta);
   margin: 0.2rem 0 0.5rem 0.2rem;
 }
 .chip {
@@ -101,9 +116,9 @@ header h1 {
   background: var(--bg);
   padding: 0.35rem 0.5rem;
   margin-bottom: 0.35rem;
-  cursor: grab;
+  cursor: pointer;
 }
-.chip:hover { border-color: var(--blue); }
+.chip:hover { border-color: var(--blue); background: var(--focus); }
 .chip .meta { color: var(--muted); font-size: 11px; }
 
 /* --- grid ---------------------------------------------------------------- */
@@ -129,7 +144,7 @@ header h1 {
   border-left: 1px solid var(--line);
   color: var(--fg-dim);
 }
-.head-row .cell.today { color: var(--bg-dark); background: var(--fg); font-weight: 600; }
+.head-row .cell.today { color: var(--bg-dark); background: var(--blue); font-weight: 600; }
 .head-row .cell .dow { font-size: 11px; color: var(--muted); }
 .head-row .cell.today .dow { color: var(--bg-dark); }
 
@@ -139,6 +154,7 @@ header h1 {
   border-left: 1px solid var(--line);
   padding: 2px;
 }
+.allday-row .block { cursor: pointer; }
 .allday-row .label {
   font-size: 10px;
   color: var(--muted);
@@ -151,12 +167,13 @@ header h1 {
   border-left: 1px solid var(--line);
 }
 .day.weekend { background: var(--bg-dark); }
+.day.now { background: rgb(122 162 247 / 5%); }
 .day.now::after {
   content: "";
   position: absolute;
   left: 0; right: 0;
   top: var(--nowtop);
-  border-top: 1px solid var(--red);
+  border-top: 2px solid var(--red);
   z-index: 2;
   pointer-events: none;
 }
@@ -178,8 +195,8 @@ header h1 {
   position: absolute;
   left: 2px; right: 2px;
   border-radius: var(--radius);
-  border-left: 3px solid var(--cyan);
-  background: var(--bg-high);
+  border-left: 4px solid var(--cyan);
+  background: var(--focus);
   color: var(--fg);
   padding: 2px 4px;
   overflow: hidden;
@@ -214,36 +231,37 @@ header h1 {
 .block.prio-H { box-shadow: inset 0 0 0 1px var(--magenta); }
 .block.prio-L { color: var(--fg-dim); }
 .block.ghost { opacity: 0.45; pointer-events: none; outline: 1px dashed var(--blue); }
+/* A projected occurrence of a series: Taskwarrior has not created it yet, so
+   there is nothing to drag. */
+.block.virtual { opacity: 0.85; border-left-style: dashed; cursor: pointer; }
 
 /* --- detail panel -------------------------------------------------------- */
 
 #panel {
   position: fixed;
-  top: 0; right: 0; bottom: 0;
-  width: 21rem;
+  inset: 0 0 0 auto;
+  width: 24rem;
+  max-width: 100vw;
+  height: 100dvh;
+  max-height: none;
+  margin: 0;
   background: var(--bg-dark);
-  border-left: 1px solid var(--edge);
+  color: var(--fg);
+  border: 0;
+  border-left: 1px solid var(--highlight);
   padding: 0.8rem;
   overflow-y: auto;
-  transform: translateX(100%);
-  /* visibility, not just the transform: a translated panel keeps its inputs
-     focusable, and the delay lets the slide finish before it is taken away. */
-  visibility: hidden;
-  transition: transform 0.12s ease-out, visibility 0s linear 0.12s;
   z-index: 5;
 }
-#panel.open {
-  transform: none;
-  visibility: visible;
-  transition: transform 0.12s ease-out, visibility 0s;
-}
+#panel:not([open]) { display: none; }
+#panel::backdrop { background: rgb(10 12 20 / 55%); }
 #panel h2 { font-size: 12px; color: var(--blue); margin: 0 0 0.6rem; }
 #panel label {
   display: block;
   font-size: 10px;
   text-transform: uppercase;
   letter-spacing: 0.08em;
-  color: var(--muted);
+  color: var(--fg-dim);
   margin: 0.6rem 0 0.15rem;
 }
 #panel input, #panel select, #panel textarea {
@@ -258,8 +276,24 @@ header h1 {
 #panel input:focus, #panel select:focus, #panel textarea:focus {
   outline: none;
   border-color: var(--blue);
+  box-shadow: 0 0 0 1px var(--blue);
 }
 #panel textarea { resize: vertical; min-height: 3.2rem; }
+#panel input:disabled, #panel select:disabled { opacity: 0.55; cursor: not-allowed; }
+#panel .note { font-size: 11px; color: var(--fg-dim); margin: 0.7rem 0 0; }
+#panel .note:empty { display: none; }
+.repeat-settings {
+  margin-top: 0.8rem;
+  padding: 0.65rem;
+  border: 1px solid var(--edge);
+  border-left: 3px solid var(--magenta);
+  border-radius: var(--radius);
+  background: rgb(187 154 247 / 5%);
+}
+#panel .repeat-settings > label { margin-top: 0; color: var(--magenta); }
+.repeat-custom { display: grid; grid-template-columns: 5rem 1fr; gap: 0.5rem; }
+#panel #repeat-summary { color: var(--cyan); }
+#f-error { color: var(--red); font-size: 12px; }
 .row { display: flex; gap: 0.4rem; margin-top: 0.8rem; flex-wrap: wrap; }
 .row button { flex: 1 1 auto; }
 button.danger:hover { border-color: var(--red); color: var(--red); }

@@ -10,26 +10,26 @@
 <div id="app">
   <header>
     <h1>task-calendar</h1>
-    <button id="prev" title="Previous week (h)">←</button>
-    <button id="today" title="This week (t)">today</button>
-    <button id="next" title="Next week (l)">→</button>
+    <button type="button" id="prev" aria-label="Previous week" title="Previous week (h)">←</button>
+    <button type="button" id="today" title="This week (t)">today</button>
+    <button type="button" id="next" aria-label="Next week" title="Next week (l)">→</button>
+    <button type="button" id="new" title="New task (n)">new task</button>
     <span id="range"></span>
-    <span id="state"></span>
-    <button id="refresh" title="Reload from task (r)">reload</button>
+    <span id="state" role="status" aria-live="polite"></span>
+    <button type="button" id="refresh" title="Reload from task (r)">reload</button>
   </header>
 
-  <aside id="side">
-    <h2>backlog — undated</h2>
+  <aside id="side" aria-labelledby="backlog-title">
+    <h2 id="backlog-title">backlog — undated</h2>
     <div id="backlog"></div>
   </aside>
 
-  <main id="grid"></main>
+  <main id="grid" aria-label="Week calendar"></main>
 </div>
 
-<!-- inert as well as aria-hidden: the closed panel is only slid off-screen,
-     so without it Tab walks into a form nobody can see. -->
-<section id="panel" role="dialog" aria-labelledby="panel-title"
-         aria-hidden="true" inert>
+<!-- showModal() makes the rest of the page inert and keeps keyboard focus in
+     the editor until it closes. -->
+<dialog id="panel" aria-labelledby="panel-title" aria-modal="true">
   <h2 id="panel-title">task</h2>
   <label for="f-desc">description</label>
   <textarea id="f-desc"></textarea>
@@ -44,22 +44,66 @@
     <option value="M">M</option>
     <option value="L">L</option>
   </select>
-  <label for="f-scheduled">scheduled</label>
-  <input id="f-scheduled" type="datetime-local" step="60">
-  <label for="f-due">due</label>
+  <div id="scheduled-row">
+    <label for="f-scheduled">scheduled</label>
+    <input id="f-scheduled" type="datetime-local" step="60">
+  </div>
+  <label for="f-due" id="f-due-label">due</label>
   <input id="f-due" type="datetime-local" step="60">
+  <section class="repeat-settings" aria-label="Repeat settings">
+    <label for="f-recur">repeat</label>
+    <select id="f-recur" aria-describedby="repeat-summary">
+      <option value="" id="repeat-none">Does not repeat</option>
+      <option value="daily">Daily</option>
+      <option value="weekdays">Weekdays (Mon–Fri)</option>
+      <option value="weekly">Weekly</option>
+      <option value="biweekly">Every 2 weeks</option>
+      <option value="monthly">Monthly</option>
+      <option value="quarterly">Every 3 months</option>
+      <option value="yearly">Yearly</option>
+      <option value="custom">Custom interval…</option>
+      <option id="repeat-existing" hidden disabled></option>
+    </select>
+    <div id="repeat-custom" class="repeat-custom" hidden>
+      <div>
+        <label for="f-repeat-count">every</label>
+        <input id="f-repeat-count" type="number" min="1" max="999" step="1" value="1" inputmode="numeric">
+      </div>
+      <div>
+        <label for="f-repeat-unit">unit</label>
+        <select id="f-repeat-unit">
+          <option value="d">days</option>
+          <option value="w">weeks</option>
+          <option value="m">months</option>
+          <option value="q">quarters</option>
+          <option value="y">years (365 days)</option>
+        </select>
+      </div>
+    </div>
+    <div id="repeat-end" hidden>
+      <label for="f-until">last due — optional</label>
+      <input id="f-until" type="datetime-local" step="60">
+    </div>
+    <p id="repeat-summary" class="note" role="status"></p>
+  </section>
   <label for="f-remind">remind — e.g. 1d,2,30m</label>
   <input id="f-remind" autocomplete="off">
+  <p id="f-note" class="note"></p>
+  <p id="f-error" role="alert" hidden></p>
   <div class="row">
-    <button class="go" id="save">save</button>
-    <button id="close">close</button>
+    <button type="button" class="go" id="save">save</button>
+    <button type="button" id="close">close</button>
   </div>
   <div class="row">
-    <button id="done">complete</button>
-    <button class="danger" id="drop">delete</button>
+    <button type="button" id="done">complete</button>
+    <button type="button" class="danger" id="drop">delete</button>
   </div>
-</section>
+  <div class="row" id="series-row" hidden>
+    <button type="button" id="edit-series">edit series</button>
+    <button type="button" class="danger" id="drop-series">delete series</button>
+  </div>
+</dialog>
 
-<div id="hint">drag to move · drag the bottom edge to set due · drag empty space to create · click to edit</div>
+<div id="hint">drag to move · drag the bottom edge to set due · new task or drag empty space to create · click to edit · set repeat for a series</div>
 
 <script src="/assets/app.js"></script>
