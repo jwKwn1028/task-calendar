@@ -61,7 +61,7 @@ task-calendar --stay-open  # keep serving until Ctrl-C
 
 When running directly from a checkout, use `./task-calendar`. Closing the last
 calendar tab or browser window stops the server automatically in about
-3 seconds. A grace period of 2.5 seconds after disconnection lets you reload;
+1–2 seconds. A grace period of one second after disconnection lets you reload;
 other open calendar tabs keep the server running. Switching to another tab
 does not stop it. In-flight task operations finish before automatic shutdown.
 

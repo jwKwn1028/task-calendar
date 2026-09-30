@@ -616,7 +616,7 @@ def change_task(calls, window):
 class CalendarServer(ThreadingHTTPServer):
     """Stay alive while a browser tab is connected, allowing time to reload."""
 
-    close_grace = 2.5
+    close_grace = 1
     session_tick = 0.5
 
     def __init__(self, address, handler, *, stay_open=False):
