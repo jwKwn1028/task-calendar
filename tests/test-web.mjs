@@ -554,22 +554,64 @@ test("double save sends only one create while the first write is pending", async
   }
 });
 
+test("a committed create with failed readback closes the editor and reports success", async () => {
+  closePanel();
+  newTask();
+  element("f-desc").value = "one task";
+  sent.length = 0;
+  fetchImpl = async () => response({ saved: true, refreshError: "export failed" });
+  try {
+    await element("save").onclick();
+    assert.equal(sent.filter((call) => call.method === "POST").length, 1);
+    assert.equal(panel.open, false, "a committed create must not remain ready to retry");
+    assert.match(element("state").textContent, /Saved.*refresh.*export failed/);
+    assert.equal(element("save").disabled, false);
+    assert.equal(element("state").classList.contains("error"), true);
+  } finally {
+    fetchImpl = failingFetch;
+    closePanel();
+  }
+});
+
+test("a failed write keeps the editor open for correction", async () => {
+  closePanel();
+  newTask();
+  element("f-desc").value = "one task";
+  fetchImpl = async (path, init) => init.method === "POST"
+    ? { ok: false, statusText: "Bad Gateway", json: async () => ({ error: "write failed" }) }
+    : response({ tasks: [], backlog: [], series: [], now: NOW });
+  try {
+    await element("save").onclick();
+    assert.equal(panel.open, true);
+    assert.equal(element("f-error").textContent, "write failed");
+    assert.equal(element("save").disabled, false);
+  } finally {
+    fetchImpl = failingFetch;
+    closePanel();
+  }
+});
+
 // --- gestures ---------------------------------------------------------------
 
 // A pointerdown on a block, then the moves, then the end of the gesture.
-function drag(block, { dy, end = "pointerup" }) {
-  const event = { button: 0, pointerId: 1, clientX: 10, clientY: 100,
+function drag(block, { dy, dx = 0, end = "pointerup" }) {
+  const cols = columns();
+  cols.forEach((col, index) => {
+    col.getBoundingClientRect = () => ({ top: 0, left: index * 100, right: (index + 1) * 100 });
+  });
+  const x = cols.indexOf(block.parentElement) * 100 + 50;
+  const event = { button: 0, pointerId: 1, clientX: x, clientY: 100,
                   target: block, stopPropagation() {}, preventDefault() {} };
-  beginMove(event, block, JSON.parse(block.dataset.task), columns());
-  block.listeners.pointermove[0]({ clientX: 10, clientY: 100 + dy });
-  block.listeners[end][0]({ clientX: 10, clientY: 100 + dy });
+  beginMove(event, block, JSON.parse(block.dataset.task), cols);
+  block.listeners.pointermove[0]({ clientX: x + dx, clientY: 100 + dy });
+  block.listeners[end][0]({ clientX: x + dx, clientY: 100 + dy });
 }
 
 // draw() does not stash the task on the node, so the tests do.
-function showDraggable(fields) {
+function showDraggable(fields, { index = 0, ...view } = {}) {
   const one = task(fields);
-  show([one]);
-  const block = blocksIn(0)[0];
+  show([one], view);
+  const block = blocksIn(index)[0];
   block.dataset.task = JSON.stringify(one);
   return block;
 }
@@ -592,6 +634,98 @@ test("a drag carries the read window, so the reply matches the screen", async ()
   drag(block, { dy: HOUR_PX });
   assert.ok(sent[0].path.endsWith("?from=2026-09-06&to=2026-09-14"));
   await turn();
+});
+
+test("dragging a due just after midnight preserves its unclipped time", async () => {
+  const block = showDraggable({ due: "2026-09-07T00:15:00+09:00" });
+  drag(block, { dy: HOUR_PX });
+  assert.deepEqual(sent[0].body, { due: "2026-09-07T01:15:00" });
+  await turn();
+});
+
+test("moving a clipped due-only block to another day keeps its time", async () => {
+  const block = showDraggable({ due: "2026-09-07T00:15:00+09:00" });
+  drag(block, { dy: 0, dx: 100 });
+  assert.deepEqual(sent[0].body, { due: "2026-09-08T00:15:00" });
+  await turn();
+});
+
+test("dragging a span clipped at day end preserves its full duration", async () => {
+  const block = showDraggable({ scheduled: "2026-09-07T23:00:00+09:00",
+                                due: "2026-09-08T01:00:00+09:00" });
+  drag(block, { dy: -HOUR_PX, dx: 100 });
+  assert.deepEqual(sent[0].body, { scheduled: "2026-09-08T22:00:00",
+                                   due: "2026-09-09T00:00:00" });
+  await turn();
+});
+
+test("transition days draw and drag using local clock hours", async () => {
+  const savedZone = process.env.TZ;
+  process.env.TZ = "America/New_York";
+  try {
+    for (const [date, offset, anchor] of [
+      ["2026-03-08", "-04:00", new Date(2026, 2, 2)],
+      ["2026-11-01", "-05:00", new Date(2026, 9, 26)],
+    ]) {
+      const block = showDraggable({ scheduled: `${date}T09:00:00${offset}`,
+                                    due: `${date}T10:00:00${offset}` },
+                                  { anchor, index: 6, now: `${date}T09:00:00${offset}` });
+      assert.equal(block.style.top, `${9 * HOUR_PX}px`);
+      assert.equal(block.style.height, `${HOUR_PX}px`);
+      assert.equal(columns()[6].style["--nowtop"], block.style.top);
+      drag(block, { dy: HOUR_PX });
+      assert.deepEqual(sent[0].body, { scheduled: `${date}T10:00:00`,
+                                       due: `${date}T11:00:00` });
+      await turn();
+    }
+  } finally {
+    process.env.TZ = savedZone;
+  }
+});
+
+test("transition-day clipping, resizing and creation follow local clock rows", async () => {
+  const savedZone = process.env.TZ;
+  process.env.TZ = "America/New_York";
+  try {
+    const anchor = new Date(2026, 2, 2);
+    let block = showDraggable({ due: "2026-03-08T00:15:00-05:00" }, { anchor, index: 6 });
+    assert.equal(block.style.top, "0px");
+    assert.equal(block.style.height, "18px");
+    drag(block, { dy: HOUR_PX });
+    assert.deepEqual(sent[0].body, { due: "2026-03-08T01:15:00" });
+    await turn();
+
+    block = showDraggable({ scheduled: "2026-03-08T23:00:00-04:00",
+                            due: "2026-03-09T01:00:00-04:00" }, { anchor, index: 6 });
+    assert.equal(block.style.top, `${23 * HOUR_PX}px`);
+    assert.equal(block.style.height, `${HOUR_PX}px`);
+
+    const one = task({ scheduled: "2026-03-08T09:00:00-04:00",
+                       due: "2026-03-08T10:00:00-04:00" });
+    show([one], { anchor });
+    const col = columns()[6];
+    block = blocksIn(6)[0];
+    const event = { button: 0, pointerId: 1, clientX: 650, clientY: 10 * HOUR_PX,
+                    target: block.querySelector(".grip"),
+                    stopPropagation() {}, preventDefault() {} };
+    context.beginResize(event, block, one);
+    block.listeners.pointermove[0]({ clientY: 11 * HOUR_PX });
+    block.listeners.pointerup[0]({ clientY: 11 * HOUR_PX });
+    assert.deepEqual(sent[0].body, { due: "2026-03-08T11:00:00" });
+    await turn();
+
+    closePanel();
+    context.beginCreate({ ...event, clientY: 9 * HOUR_PX, target: col }, col,
+                        new Date(2026, 2, 8));
+    col.listeners.pointermove[0]({ clientY: 10 * HOUR_PX });
+    col.listeners.pointerup[0]({ clientY: 10 * HOUR_PX });
+    assert.equal(element("f-scheduled").value, "2026-03-08T09:00");
+    assert.equal(element("f-due").value, "2026-03-08T10:00");
+    closePanel();
+  } finally {
+    process.env.TZ = savedZone;
+    closePanel();
+  }
 });
 
 test("the poll cannot rebuild the grid under a drag in flight", async () => {

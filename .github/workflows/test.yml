@@ -1,5 +1,4 @@
-# The suite mocks the `task` CLI, so nothing here needs Taskwarrior installed
-# and nothing reads a real database.
+# Optional real-CLI tests use disposable databases; other tests mock Taskwarrior.
 name: test
 
 on:

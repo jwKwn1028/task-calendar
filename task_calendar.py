@@ -38,7 +38,8 @@ TASK_BIN = shutil.which("task")
 
 # Programmatic invocation: no decoration, no hooks, and no GC -- GC renumbers
 # ids while the UI holds uuids.
-TASK_RO = ["rc.verbose=nothing", "rc.hooks=0", "rc.gc=0"]
+# Define remind so Taskwarrior treats it as a field without a user UDA.
+TASK_RO = ["rc.verbose=nothing", "rc.hooks=0", "rc.gc=0", "rc.uda.remind.type=string"]
 # A write reaches exactly the tasks it names.  Left to a taskrc, a `yes` for
 # recurrence.confirmation would copy one occurrence's new due onto every one
 # of its siblings; series edits name their tasks through a filter instead,
@@ -607,7 +608,11 @@ def change_task(calls, window):
     with TASK_LOCK:
         for call in calls:
             run_task(call, write=True)
-        return collect(window)
+        try:
+            return collect(window)
+        except TaskError as failure:
+            # A committed create must not be retried after a failed refresh.
+            return {"saved": True, "refreshError": str(failure)}
 
 
 # --- http ------------------------------------------------------------------

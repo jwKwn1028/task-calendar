@@ -166,6 +166,23 @@ class CollectionTests(unittest.TestCase):
         self.assertTrue(app.shape({}, midnight_due, None)["allDay"])
 
 
+class MutationTests(unittest.TestCase):
+    def test_committed_write_is_acknowledged_when_readback_fails(self):
+        call = ["add", "--", "one task"]
+        with patch.object(app, "run_task") as run:
+            with patch.object(app, "collect", side_effect=app.TaskError("export failed")):
+                result = app.change_task([call], None)
+        self.assertEqual(result, {"saved": True, "refreshError": "export failed"})
+        run.assert_called_once_with(call, write=True)
+
+    def test_write_failure_still_raises_without_readback(self):
+        with patch.object(app, "run_task", side_effect=app.TaskError("write failed")):
+            with patch.object(app, "collect") as collect:
+                with self.assertRaisesRegex(app.TaskError, "write failed"):
+                    app.change_task([["add", "--", "one task"]], None)
+        collect.assert_not_called()
+
+
 SERIES = "33333333-3333-4333-8333-333333333333"
 
 

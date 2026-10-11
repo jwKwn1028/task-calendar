@@ -59,7 +59,7 @@ OCCURRENCE=44444444-4444-4444-8444-444444444444
 SERIES_FILTER="( uuid:$SERIES or ( parent:$SERIES and ( status:pending or status:waiting ) ) )"
 # Every write pins these; recurrence.confirmation=no is what keeps a drag on
 # one occurrence from rewriting all of its siblings.
-RW=(rc.verbose=nothing rc.hooks=0 rc.gc=0 rc.confirmation=off
+RW=(rc.verbose=nothing rc.hooks=0 rc.gc=0 rc.uda.remind.type=string rc.confirmation=off
     rc.recurrence.confirmation=no rc.bulk=0)
 
 # --- reporting -------------------------------------------------------------
@@ -477,6 +477,14 @@ printf 'not json\n' >"$TASKS"
 out=$(authed GET /api/tasks)
 [ "$(code "$out")" = 502 ] || fail "malformed task output returned $(code "$out"), not 502"
 body_has "$out" 'invalid JSON' || fail 'malformed task output had no useful error'
+reset
+out=$(authed POST /api/tasks '{"description":"saved despite refresh failure"}')
+[ "$(code "$out")" = 200 ] || fail 'a committed create was reported as a failed write'
+body_has "$out" '"saved": true' || fail 'a committed create was not acknowledged'
+body_has "$out" '"refreshError"' || fail 'the failed refresh was not reported'
+expect_argv 'a create was lost when its following export failed' \
+    "${RW[@]}" add -- 'saved despite refresh failure'
+[ "$(grep -c '"add"' "$ARGV_LOG")" = 1 ] || fail 'a failed refresh repeated the create'
 cp "$TEST_TMP/tasks.good.json" "$TASKS"
 out=$(authed GET /api/tasks)
 [ "$(code "$out")" = 200 ] || fail 'the server did not recover after malformed task output'

@@ -99,6 +99,10 @@ next column.
 Blocks that overlap in time divide the available day width into as many lanes
 as the overlapping group requires.
 
+Rows use local clock hours, including on daylight-saving transition days.
+Dragging moves the task's actual anchoring time rather than its clipped drawn
+edge, and carries a separate due by the same time shift.
+
 ### Date-only and midnight values
 
 The midnight rule applies only to the anchoring field. Taskwarrior stores a
@@ -113,7 +117,7 @@ separate `due` value is midnight.
 
 | Gesture or control | Taskwarrior operation |
 |---|---|
-| Drag a block | Modify `scheduled`; shift `due` by the same amount when present |
+| Drag a block | Move `scheduled`, or `due` when alone; carry a separate `due` by the same amount |
 | Drag a block's bottom edge | Modify `due` |
 | Drag an empty grid range | Open a prefilled editor; saving runs `task add` |
 | Select **new task** | Open an empty editor |
@@ -252,6 +256,10 @@ progress so a render cannot remove the block under the pointer.
 Conflicting changes use last-write-wins behavior. Taskwarrior's `task undo`
 can revert an unintended write.
 
+If an edit commits but the following task export fails, the editor closes and
+reports that the task was saved but the calendar could not refresh. Select
+**reload** to refresh the view; the committed operation is not repeated.
+
 Reads request only dated records that can overlap the displayed week. The
 server validates the `?from=&to=` dates before building the Taskwarrior filter.
 Undated pending tasks and every recurring template are selected by separate
@@ -304,7 +312,7 @@ from reading the response. The application therefore uses several controls:
 Read commands set:
 
 ```text
-rc.verbose=nothing rc.hooks=0 rc.gc=0
+rc.verbose=nothing rc.hooks=0 rc.gc=0 rc.uda.remind.type=string
 ```
 
 Write commands add:
@@ -315,6 +323,11 @@ rc.confirmation=off rc.recurrence.confirmation=no rc.bulk=0
 
 Disabling garbage collection matters because Taskwarrior GC can renumber task
 IDs while the UI holds UUIDs.
+
+The `remind` string attribute is defined for each invocation, so the reminder
+field works with an unmodified Taskwarrior configuration. Without that
+definition, Taskwarrior would interpret even an empty `remind:` as description
+text. These command overrides do not change the user's taskrc.
 
 `rc.recurrence.confirmation=no` makes each write reach exactly the tasks it
 names. With `yes` in a taskrc, dragging one occurrence would copy its new `due`
@@ -352,6 +365,9 @@ meaning in the browser and `task next`:
   filtering logic.
 - `web/index.html`, `web/style.css`, and `web/app.js` implement the browser UI.
 - `tests/test_task_calendar.py` covers pure Python boundaries.
+- `tests/test_taskwarrior_integration.py` checks descriptions and reminders
+  against the installed Taskwarrior in a disposable database; it skips when
+  Taskwarrior is unavailable.
 - `tests/test_browser_lifecycle.py` checks automatic shutdown with loopback HTTP
   connections, including reloads, multiple tabs, and in-flight writes.
 - `tests/test-task-calendar.sh` exercises the real server over HTTP with a mock
@@ -413,6 +429,11 @@ supported period, 30 occurrences each, in `Asia/Seoul` and
 The mock records JSON arrays instead of flattened command strings so the tests
 can verify exact argument boundaries.
 
+The optional real-CLI suite uses an empty taskrc and a temporary data directory
+to verify reminder storage and clearing without user configuration. The HTTP
+and Python suites also distinguish a failed write from a committed write whose
+following export failed.
+
 ### Browser tests
 
 The Node suite executes `web/app.js` itself in a `vm` context with a minimal
@@ -420,12 +441,14 @@ fake document. It covers:
 
 - overlap-lane allocation;
 - day anchoring and column clipping;
+- clock placement and gestures across daylight-saving transitions, and moving
+  a due-only block whose lead-in is clipped at midnight;
 - task-color precedence;
 - keyboard access to the grid;
 - drag, resize, cancellation, and create gestures;
 - suppression of polling while a drag is active;
 - protection against stale week responses;
-- duplicate-save prevention; and
+- duplicate-save prevention, including committed creates with failed refreshes; and
 - the three editor modes (task, occurrence, and series), including projected
   blocks that cannot be dragged, series saves that send only changed fields,
   and the scheduled field giving way to **repeat**.

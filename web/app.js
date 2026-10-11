@@ -85,6 +85,13 @@ function sameDay(a, b) {
          a.getDate() === b.getDate();
 }
 function minutesInto(d) { return d.getHours() * 60 + d.getMinutes(); }
+// Local clock minutes, independent of DST offsets.
+function wallMinutes(when, anchor) {
+  const wall = Date.UTC(when.getFullYear(), when.getMonth(), when.getDate(),
+                        when.getHours(), when.getMinutes(), when.getSeconds());
+  const midnight = Date.UTC(anchor.getFullYear(), anchor.getMonth(), anchor.getDate());
+  return (wall - midnight) / 60000;
+}
 function snap(min) { return Math.round(min / SNAP) * SNAP; }
 function hhmm(d) { return `${pad(d.getHours())}:${pad(d.getMinutes())}`; }
 
@@ -148,7 +155,10 @@ async function mutate(path, method, body) {
     say("…");
     const sep = path.includes("?") ? "&" : "?";
     const data = await api(`${path}${sep}${window}`, method, body);
-    if (view === viewGeneration) {
+    if (data.saved === true) {
+      // A failed refresh does not undo the write.
+      say(`Saved, but the calendar could not refresh: ${data.refreshError}`, true);
+    } else if (view === viewGeneration) {
       absorb(data);
       say("");
     } else {
@@ -362,8 +372,8 @@ function place(days) {
     const midnight = days[index];
     // Clamped to the column it is drawn in, so a span beginning the evening
     // before -- or running past midnight -- stays inside its own day.
-    const startMin = Math.max(0, Math.round((from - midnight) / 60000));
-    const endMin = Math.min(24 * 60, Math.round((to - midnight) / 60000));
+    const startMin = Math.max(0, Math.round(wallMinutes(from, midnight)));
+    const endMin = Math.min(24 * 60, Math.round(wallMinutes(to, midnight)));
     perDay[index].push({ task, from, to, startMin, endMin });
   }
   perDay.forEach((items, index) => {
@@ -475,9 +485,8 @@ function beginMove(ev, block, task, columns) {
   if (mutationInFlight || ev.target.classList.contains("grip") || ev.button !== 0) return;
   ev.stopPropagation();
   ev.preventDefault();
-  const { from, to } = spanOf(task);
+  const anchor = dayOf(task);
   const startY = ev.clientY, startX = ev.clientX;
-  const startMin = Number(block.dataset.startMin);
   const originalTop = parseFloat(block.style.top);
   const originalColumn = block.parentElement;
   let moved = false, minutes = 0;
@@ -502,17 +511,15 @@ function beginMove(ev, block, task, columns) {
       }
       if (!moved) { openPanel(task, block); return; }
       const target = new Date(block.parentElement.dataset.date + "T00:00:00");
-      const newFrom = new Date(target);
-      newFrom.setMinutes(snap(startMin + minutes));
-      // The logical length is carried across, so dragging a span that was
-      // drawn clamped to its column cannot silently shorten it.
-      const newTo = new Date(+newFrom + (to - from));
+      // Move the actual anchor, including clipped due-only blocks.
+      target.setMinutes(snap(minutesInto(anchor) + minutes));
       const patch = {};
       if (task.scheduled) {
-        patch.scheduled = iso(newFrom);
-        if (task.due) patch.due = iso(newTo);
+        patch.scheduled = iso(target);
+        // Preserve the full duration across days and DST changes.
+        if (task.due) patch.due = iso(new Date(+new Date(task.due) + (target - anchor)));
       } else {
-        patch.due = iso(newTo);
+        patch.due = iso(target);
       }
       mutate(`/api/task/${task.uuid}`, "POST", patch);
     },
