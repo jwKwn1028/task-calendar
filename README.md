@@ -1,7 +1,7 @@
 # task-calendar
 
-Editable weekly calendar for Taskwarrior, with drag/resize, recurring tasks,
-and an undated backlog. Runs locally; edits go through the `task` CLI.
+Local Taskwarrior week/month calendar with project/tag filters, drag/resize,
+recurring tasks, and an undated backlog. Edits use the `task` CLI.
 
 Requires Taskwarrior 3.x, Python 3.9+, and a modern browser.
 

@@ -1,9 +1,4 @@
-"""Loopback Taskwarrior week-calendar server.
-
-The executable entry point lives in ``task-calendar``.  Keeping the
-implementation in an importable module lets the validation, filtering, and
-HTTP boundary be tested with the Python standard library.
-"""
+"""Loopback Taskwarrior week/month calendar server."""
 
 from __future__ import annotations
 
@@ -20,7 +15,9 @@ import sys
 import threading
 import time
 import webbrowser
+from collections import Counter
 from datetime import date, datetime, timedelta, timezone
+from heapq import nlargest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -32,18 +29,11 @@ ASSETS = {
     "style.css": "text/css; charset=utf-8",
 }
 
-# Resolved once: PATH will not change under a running process, and run_task
-# would otherwise pay for a lookup on every call.
 TASK_BIN = shutil.which("task")
 
-# Programmatic invocation: no decoration, no hooks, and no GC -- GC renumbers
-# ids while the UI holds uuids.
-# Define remind so Taskwarrior treats it as a field without a user UDA.
+# Disable hooks/GC and define remind without changing the user's taskrc.
 TASK_RO = ["rc.verbose=nothing", "rc.hooks=0", "rc.gc=0", "rc.uda.remind.type=string"]
-# A write reaches exactly the tasks it names.  Left to a taskrc, a `yes` for
-# recurrence.confirmation would copy one occurrence's new due onto every one
-# of its siblings; series edits name their tasks through a filter instead,
-# which is the one place more than one task is touched and bulk matters.
+# Disable recurrence propagation; series writes select their tasks explicitly.
 TASK_RW = [
     *TASK_RO,
     "rc.confirmation=off",
@@ -51,9 +41,7 @@ TASK_RW = [
     "rc.bulk=0",
 ]
 
-# Collection is filtered before export.  An RLock keeps each read-back on one
-# consistent side of every write while still allowing run_task to guard an
-# individual process when called on its own.
+# Keep writes and readbacks atomic while allowing nested run_task() calls.
 TASK_LOCK = threading.RLock()
 
 UUID_RE = re.compile(
@@ -65,9 +53,7 @@ DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
 REMIND_RE = re.compile(r"^[0-9smhd.,: ]{0,64}$")
-# Recurrence periods in Taskwarrior's own spelling.  To its recurrence code a
-# number followed by m counts months and by q quarters, whatever the same
-# letters mean elsewhere; y is a flat 365 days.
+# Taskwarrior recurrence units: m=months, q=quarters, y=365 days.
 RECUR_RE = re.compile(
     r"^(?:daily|weekdays|weekly|biweekly|fortnight|monthly|bimonthly|quarterly"
     r"|semiannual|annual|yearly|biannual|biyearly|[1-9][0-9]{0,2}[dwmqy])$"
@@ -87,9 +73,8 @@ EDITABLE_FIELDS = {
 MAX_TEXT = 512
 MAX_BODY = 64 * 1024
 MAX_BACKLOG = 100
-# Projection bounds for one series in one reply.  The page's nine-day window
-# never comes near the second, and a daily series half a century old stays
-# inside the first.
+# Month grids need at most 44 days, including slack.
+MAX_WINDOW_DAYS = 62
 MAX_STEPS = 100_000
 MAX_OCCURRENCES = 400
 DAY = 86400
@@ -103,7 +88,7 @@ class TaskError(RuntimeError):
     """A failure at the Taskwarrior process boundary."""
 
 
-# --- validation: everything below runs before a value becomes an argv -------
+# Validation
 
 
 def want_uuid(value):
@@ -134,10 +119,7 @@ def want_date(value):
 def want_text(value):
     if not isinstance(value, str):
         raise Refused("not text")
-    # Control characters would let one logical value span several task terms,
-    # but the panel offers a textarea, so a newline is ordinary input rather
-    # than an attack: it collapses to a space instead of being deleted, which
-    # would glue the words on either side of it together.
+    # Replace control characters with spaces to preserve word boundaries.
     text = " ".join("".join(c if c.isprintable() else " " for c in value).split())
     if not text:
         raise Refused("empty text")
@@ -161,27 +143,46 @@ def want_clearable_text(body, field):
     return value
 
 
-def want_window(query):
-    """Return an inclusive (first, last) date pair, or None for no window."""
+NO_FILTER = ("", "")
+
+
+def want_filter_name(params, field):
+    """Validate an exact filter name; names never become CLI arguments."""
+    values = params.get(field)
+    if values is None:
+        return ""
+    if len(values) != 1:
+        raise Refused(f"{field} must be given once")
+    name = values[0]
+    if len(name) > MAX_TEXT or not name.isprintable():
+        raise Refused(f"{field} is not a usable name")
+    return name
+
+
+def want_view(query):
+    """Return (inclusive date window or None, (project, tag)); empty names match any."""
     try:
         params = parse_qs(query, keep_blank_values=True, max_num_fields=8)
     except ValueError:
         raise Refused("too many query parameters") from None
-    unknown = set(params) - {"from", "to"}
+    unknown = set(params) - {"from", "to", "project", "tag"}
     if unknown:
         raise Refused(f"unknown query parameter: {sorted(unknown)[0]}")
+    backlog_filter = (want_filter_name(params, "project"), want_filter_name(params, "tag"))
     first, last = params.get("from"), params.get("to")
     if first is None and last is None:
-        return None
+        return None, backlog_filter
     if not first or not last or len(first) != 1 or len(last) != 1:
         raise Refused("from and to must each be given once")
     window = (want_date(first[0]), want_date(last[0]))
     if window[0] > window[1]:
         raise Refused("from is after to")
-    return window
+    if (window[1] - window[0]).days + 1 > MAX_WINDOW_DAYS:
+        raise Refused(f"the window is longer than {MAX_WINDOW_DAYS} days")
+    return window, backlog_filter
 
 
-# --- the task CLI ----------------------------------------------------------
+# Task CLI
 
 
 def run_task(args, *, write=False):
@@ -189,8 +190,7 @@ def run_task(args, *, write=False):
         raise TaskError("task is not on PATH")
     argv = [TASK_BIN, *(TASK_RW if write else TASK_RO), *args]
     try:
-        # stdin must be closed, not inherited: `task delete` still prompts when
-        # it sees an open stdin, and would hang holding the launching terminal.
+        # Closed stdin prevents deletion prompts from hanging the launcher.
         with TASK_LOCK:
             done = subprocess.run(
                 argv,
@@ -228,9 +228,7 @@ def dated_filters(window):
         return ["status.not:deleted", "( scheduled.any: or due.any: )"]
 
     first, last = window
-    # before/after are strict in Taskwarrior.  Adjacent midnights make the
-    # requested calendar dates inclusive; the final exact check remains in
-    # touches() so a broad CLI match can never put a wrong task on the page.
+    # Strict before/after bounds need adjacent midnights; touches() refines the match.
     lower = (first - timedelta(days=1)).isoformat()
     upper = (last + timedelta(days=1)).isoformat()
     overlap = (
@@ -241,15 +239,10 @@ def dated_filters(window):
 
 
 def collection_filters(window):
-    """One export: visible dated tasks, the undated backlog, and every series.
-
-    A recurring template's due is its first occurrence, which can lie in any
-    week at all, so templates are fetched whatever the window.  There are
-    only ever a handful of them.
-    """
+    """Export global active metadata and series, plus history in the window."""
     status_filter, dated = dated_filters(window)
-    backlog = "( status:pending and scheduled.none: and due.none: )"
-    return [status_filter, f"( {dated} or {backlog} or status:recurring )"]
+    active = "( status:pending or status:waiting )"
+    return [status_filter, f"( {dated} or {active} or status:recurring )"]
 
 
 def local(stamp):
@@ -275,12 +268,7 @@ def touches(scheduled, due, window):
 
 
 def placement(task):
-    """The local (scheduled, due) a task is drawn between.
-
-    Taskwarrior advances due for each occurrence of a series but copies
-    scheduled from the template unchanged, so an occurrence's scheduled names
-    the first occurrence's day.  An occurrence is placed by due alone.
-    """
+    """Local (scheduled, due), ignoring stale scheduled values on occurrences."""
     scheduled, due = local(task.get("scheduled")), local(task.get("due"))
     if task.get("parent") and task.get("recur") and due is not None:
         return None, due
@@ -319,20 +307,13 @@ def shape(task, scheduled, due):
         "until": until.isoformat() if until else None,
         "series": series_of(task),
         "virtual": False,
-        # The anchoring field is scheduled when present, otherwise due.  A
-        # midnight anchor has no meaningful row, so it belongs in all-day.
         "allDay": midnight(anchor),
     }
 
 
-# --- recurrence: where a series' next occurrences will fall ------------------
-#
-# A port of getNextRecurrence() from Taskwarrior's src/recur.cpp, restricted to
-# the periods RECUR_RE admits.  Month and year steps work on the local wall
-# clock and pull a day back until it exists -- and the pulled-back day sticks,
-# so a series from 31 January goes on to the 28th of every later month.
-# Every other step adds a fixed number of seconds, which is why a daily series
-# drifts by an hour across a daylight-saving change there too.
+# Recurrence
+# Match Taskwarrior's getNextRecurrence(): sticky calendar clamping for month/year
+# steps, fixed seconds otherwise (including DST drift).
 
 NAMED_PERIODS = {
     "daily": ("seconds", DAY),
@@ -385,14 +366,12 @@ def add_seconds(when, seconds):
 
 
 def next_weekday(when):
-    # Friday skips to Monday, Saturday too, and Sunday is one day from Monday.
     days = {4: 3, 5: 2}.get(when.weekday(), 1)
     return add_seconds(when, days * DAY)
 
 
 def stepper(period):
-    """How Taskwarrior advances an occurrence, or None for a period this
-    calendar does not follow."""
+    """Return a Taskwarrior recurrence step, or None for an unsupported period."""
     if not isinstance(period, str) or not RECUR_RE.fullmatch(period):
         return None
     if period in NAMED_PERIODS:
@@ -410,13 +389,7 @@ def stepper(period):
 
 
 def occurrences(template, window):
-    """Local due datetimes of the occurrences Taskwarrior has not created yet.
-
-    The template's mask holds one character for every occurrence already
-    created, whatever became of it since, so projection starts after them: a
-    completed or deleted occurrence never comes back as a projection.  until
-    is inclusive, as in Taskwarrior.
-    """
+    """Project uncreated due dates after the template's mask, through until inclusive."""
     step = stepper(template.get("recur"))
     when = local(template.get("due"))
     if step is None or when is None:
@@ -439,8 +412,6 @@ def occurrences(template, window):
 
 def projected(template, due):
     item = shape(template, None, due)
-    # Not a task yet: Taskwarrior creates it on some later run with gc on,
-    # as whatever the template then says.
     item.update(status="pending", urgency=0, virtual=True)
     return item
 
@@ -453,42 +424,57 @@ def urgency(task):
     return value if math.isfinite(value) else 0.0
 
 
-def collect(window=None):
-    # Unlike the old all-tasks export, one combined expression bounds dated
-    # records at Taskwarrior while retaining the pending undated backlog.
+def matches_filter(task, backlog_filter):
+    project, tag = backlog_filter
+    if project and task.get("project") != project:
+        return False
+    tags = task.get("tags")
+    return not tag or (isinstance(tags, list) and tag in tags)
+
+
+def collect(window=None, backlog_filter=NO_FILTER):
     with TASK_LOCK:
         source = export_tasks(collection_filters(window))
 
     dated = []
     backlog = []
     series = []
+    projects = Counter()
+    tags = Counter()
     for task in source:
         if task.get("status") == "recurring":
-            # A template is not an occurrence.  Drawn as one, it would sit on
-            # top of the real first occurrence, and a drag would silently
-            # re-anchor the whole series.
+            # Templates are edited as series, never drawn as occurrences.
             series.append(task)
             continue
+        if task.get("status") in ("pending", "waiting"):
+            project = task.get("project")
+            if isinstance(project, str) and project:
+                projects[project] += 1
+            task_tags = task.get("tags")
+            if isinstance(task_tags, list):
+                tags.update({tag for tag in task_tags if isinstance(tag, str) and tag})
         scheduled, due = placement(task)
         if scheduled or due:
             if window is None or touches(scheduled, due, window):
                 dated.append(shape(task, scheduled, due))
-        elif task.get("status") == "pending":
-            backlog.append(shape(task, scheduled, due))
-    # rc.gc=0 keeps Taskwarrior from creating occurrences on our reads, and
-    # recurrence.limit keeps it to one ahead even with gc on, so the weeks
-    # beyond would otherwise look free of every series.
+        elif task.get("status") == "pending" and matches_filter(task, backlog_filter):
+            backlog.append(task)
+    # With GC disabled, future occurrences must be projected.
     if window is not None:
         for template in series:
             dated.extend(projected(template, due) for due in occurrences(template, window))
-    backlog.sort(key=urgency, reverse=True)
     backlog_total = len(backlog)
+    backlog = nlargest(MAX_BACKLOG, backlog, key=urgency)
     return {
         "tasks": dated,
         "series": [shape(template, None, local(template.get("due"))) for template in series],
-        "backlog": backlog[:MAX_BACKLOG],
+        "backlog": [shape(task, None, None) for task in backlog],
         "backlogTotal": backlog_total,
         "backlogTruncated": backlog_total > MAX_BACKLOG,
+        "backlogFilter": {"project": backlog_filter[0], "tag": backlog_filter[1]},
+        "projects": [{"name": name, "count": count}
+                     for name, count in sorted(projects.items())],
+        "tags": [{"name": name, "count": count} for name, count in sorted(tags.items())],
         "now": datetime.now().astimezone().isoformat(),
     }
 
@@ -510,9 +496,7 @@ def field_args(body):
     if "recur" in body:
         recur = want_clearable_text(body, "recur")
         if recur:
-            # Taskwarrior repeats from due and copies scheduled onto every
-            # occurrence unchanged; a series with one would stack them all on
-            # its first day.
+            # Repeating tasks advance due but retain scheduled unchanged.
             if body.get("scheduled"):
                 raise Refused("a recurring task cannot be scheduled: "
                               "Taskwarrior repeats due, not scheduled")
@@ -549,8 +533,7 @@ def field_args(body):
         if not isinstance(tags, list) or len(tags) > 16:
             raise Refused("tags must be a list of at most 16")
         args.append("tags:" + ",".join(want_match(TAG_RE, tag, "tag") for tag in tags))
-    # Description last and behind `--`, so Taskwarrior reads the rest of the
-    # line as literal text instead of parsing +tag / project: out of it.
+    # Keep description literal: put it last, after --.
     if "description" in body:
         args += ["--", want_text(body["description"])]
     return args
@@ -566,24 +549,12 @@ def add_args(body):
 
 
 def series_filter(uuid):
-    """A template and the occurrences still to come.
-
-    Completed and deleted occurrences are history and stay out of it.  That is
-    why a series is never changed through Taskwarrior's own propagation:
-    with gc off the working set still lists occurrences completed since the
-    last gc, and propagating a delete turns them into deleted ones.
-    """
+    """Select the template and pending/waiting occurrences, preserving history."""
     return f"( uuid:{uuid} or ( parent:{uuid} and ( status:pending or status:waiting ) ) )"
 
 
 def series_calls(uuid, body):
-    """The writes that change a series, all validated before any runs.
-
-    A new due moves the template alone.  Taskwarrior would copy one literal
-    date onto every occurrence; on the template it re-times only the
-    occurrences not created yet, and those already created stay individual
-    tasks that are moved one by one.
-    """
+    """Validate series writes; a due change moves only the template."""
     body = dict(body)
     if "scheduled" in body:
         raise Refused("a series is placed by due; Taskwarrior does not repeat scheduled")
@@ -603,19 +574,19 @@ def series_calls(uuid, body):
     return calls
 
 
-def change_task(calls, window):
+def change_task(calls, window, backlog_filter=NO_FILTER):
     """Write and read back without allowing another request between them."""
     with TASK_LOCK:
         for call in calls:
             run_task(call, write=True)
         try:
-            return collect(window)
+            return collect(window, backlog_filter)
         except TaskError as failure:
             # A committed create must not be retried after a failed refresh.
             return {"saved": True, "refreshError": str(failure)}
 
 
-# --- http ------------------------------------------------------------------
+# HTTP
 
 
 class CalendarServer(ThreadingHTTPServer):
@@ -660,11 +631,7 @@ class CalendarServer(ThreadingHTTPServer):
 class Handler(BaseHTTPRequestHandler):
     server_version = "task-calendar"
     sys_version = ""
-    # Ordinary replies set Content-Length for HTTP/1.1 keep-alive. The browser
-    # lifetime stream is delimited by explicitly closing its connection.
     protocol_version = "HTTP/1.1"
-    # A client that announces a body and then stalls would otherwise hold a
-    # thread for as long as it liked.
     timeout = 30
     token = ""
     hosts = ()
@@ -685,7 +652,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        # Nothing here should ever be embedded, cached or sniffed elsewhere.
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header(
@@ -696,17 +662,14 @@ class Handler(BaseHTTPRequestHandler):
         )
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
-        # A refusal usually happens before the request body has been read, and
-        # leftover bytes in the socket would be parsed as the next request on a
-        # kept-alive connection. send_header closes it for us.
+        # Unread body bytes after a refusal must not become another request.
         if code >= 400:
             self.send_header("Connection", "close")
         try:
             self.end_headers()
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
-            # Navigation aborts obsolete reads.  Their Taskwarrior work may
-            # already have finished, but the vanished client is not an error.
+            # Navigation can disconnect an obsolete read.
             return
 
     def valid_host(self):
@@ -721,8 +684,7 @@ class Handler(BaseHTTPRequestHandler):
         if origin is not None and origin.strip() not in self.allowed_origins:
             self.reply(403, {"error": "cross-origin request refused"})
             return False
-        # A custom header cannot be set cross-origin without a preflight this
-        # server never grants, so a token here is unreachable from another page.
+        # Cross-origin custom headers require a preflight this server denies.
         sent = self.headers.get("X-Task-Calendar-Token") or ""
         if not hmac.compare_digest(sent, self.token):
             self.reply(403, {"error": "bad or missing token"})
@@ -786,7 +748,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/tasks":
             if not self.guard():
                 return
-            self.dispatch(lambda: collect(want_window(parsed.query)))
+            self.dispatch(lambda: collect(*want_view(parsed.query)))
             return
         self.reply(404, {"error": "no such path"})
 
@@ -817,12 +779,10 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         try:
-            # The grid the caller is looking at, so the reply that follows a
-            # write is the same shape as a read.
-            window = want_window(parsed.query)
+            window, backlog_filter = want_view(parsed.query)
             if path == "/api/tasks":
                 call = add_args(self.body())
-                self.dispatch(lambda: change_task([call], window))
+                self.dispatch(lambda: change_task([call], window, backlog_filter))
                 return
             parts = path.strip("/").split("/")
             if len(parts) in (3, 4) and parts[:2] == ["api", "task"]:
@@ -846,7 +806,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self.reply(404, {"error": "no such action"})
                     return
-                self.dispatch(lambda: change_task(calls, window))
+                self.dispatch(lambda: change_task(calls, window, backlog_filter))
                 return
         except Refused as refusal:
             self.reply(400, {"error": str(refusal)})
@@ -869,7 +829,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Editable week grid over Taskwarrior, served on loopback."
+        description="Editable week/month calendar over Taskwarrior, served on loopback."
     )
     parser.add_argument(
         "--port", type=int, default=0, help="port to bind (default: an ephemeral one)"
@@ -893,9 +853,7 @@ def main():
             sys.exit(f"task-calendar: missing {WEB / needed}")
 
     Handler.token = secrets.token_urlsafe(32)
-    # Read once, at startup: the token is fixed for the run, and a missing or
-    # unreadable file is then a startup error with a clear message rather than
-    # a traceback raised inside a request thread.
+    # Load assets at startup so missing files fail before serving requests.
     try:
         Handler.page = (
             (WEB / "index.html").read_text().replace("__TOKEN__", Handler.token)
@@ -912,8 +870,7 @@ def main():
     Handler.allowed_origins = tuple(f"http://{host}" for host in Handler.hosts)
     url = f"http://127.0.0.1:{port}/"
 
-    # Flushed: stdout is block-buffered when it is a pipe, and anything
-    # supervising this process needs the URL before the first request.
+    # Supervisors reading a pipe need the URL immediately.
     print(f"task-calendar: serving {url}", flush=True)
     print("task-calendar: " + ("Ctrl-C to stop" if options.stay_open else
           "close all calendar tabs to stop (or press Ctrl-C)"), flush=True)

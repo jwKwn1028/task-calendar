@@ -1,25 +1,33 @@
 "use strict";
 
 const TOKEN = document.body.dataset.token;
-const SNAP = 15;              // minutes; matches how coarsely one actually plans
-const DEFAULT_SPAN = 30;      // minutes given to a task carrying only one time
+const SNAP = 15;              // minutes
+const DEFAULT_SPAN = 30;      // minutes
 const MIN_SPAN = 15;
+const MONTH_VISIBLE = 4;
+const TAG_SUGGESTIONS = 12;
+const HINTS = {
+  week: "drag to move · drag the bottom edge to set due · new task or drag empty " +
+        "space to create · click to edit · set repeat for a series",
+  month: "click a task to edit · + to add on a date · click a date for its week · " +
+         "w / m to switch view",
+};
 
 const el = (id) => document.getElementById(id);
 const grid = el("grid");
 const panel = el("panel");
 
-let state = { anchor: startOfWeek(new Date()), tasks: [], backlog: [],
-              backlogTotal: 0, backlogTruncated: false, series: {},
-              now: new Date(), selected: null, draft: null, mode: "task" };
+let state = { anchor: startOfWeek(new Date()), focusDate: new Date(), view: "week",
+              projectFilter: "", tagFilter: "", projects: [], tags: [], tasks: [], backlog: [],
+              backlogTotal: 0, backlogTruncated: false, backlogFilter: { project: "", tag: "" },
+              series: {}, now: new Date(), selected: null, draft: null, mode: "task" };
 
 let viewGeneration = 0;
 let loadGeneration = 0;
 let loadController = null;
 let mutationInFlight = false;
 
-// A streamed connection lives as long as this document. Server-side pulses
-// detect even a killed browser; hidden tabs need no JavaScript heartbeat.
+// Server pulses detect closed browsers without background-tab timers.
 let sessionController = null;
 let sessionRetry = null;
 let pageActive = true;
@@ -41,7 +49,7 @@ async function connectSession() {
       reader.releaseLock();
     }
   } catch (err) {
-    // Reconnect transient failures within the server's reload grace period.
+    // Retry within the server's reload grace period.
   } finally {
     if (sessionController === controller) {
       sessionController = null;
@@ -61,7 +69,7 @@ window.addEventListener("pageshow", () => {
   connectSession();
 });
 
-// --- time helpers ---------------------------------------------------------
+// Time
 
 function pad(n) { return String(n).padStart(2, "0"); }
 
@@ -80,6 +88,16 @@ function startOfWeek(d) {
   return out;
 }
 function addDays(d, n) { const o = new Date(d); o.setDate(o.getDate() + n); return o; }
+function startOfMonth(d) { return new Date(d.getFullYear(), d.getMonth(), 1); }
+function calendarDays() {
+  const first = state.view === "month" ? startOfWeek(state.anchor) : state.anchor;
+  const end = state.view === "month"
+    ? addDays(startOfWeek(new Date(state.anchor.getFullYear(), state.anchor.getMonth() + 1, 0)), 7)
+    : addDays(first, 7);
+  const days = [];
+  for (let d = first; d < end; d = addDays(d, 1)) days.push(d);
+  return days;
+}
 function sameDay(a, b) {
   return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() &&
          a.getDate() === b.getDate();
@@ -95,7 +113,7 @@ function wallMinutes(when, anchor) {
 function snap(min) { return Math.round(min / SNAP) * SNAP; }
 function hhmm(d) { return `${pad(d.getHours())}:${pad(d.getMinutes())}`; }
 
-// --- api ------------------------------------------------------------------
+// API
 
 async function api(path, method = "GET", body, signal) {
   const headers = { "X-Task-Calendar-Token": TOKEN };
@@ -109,11 +127,16 @@ async function api(path, method = "GET", body, signal) {
   return data;
 }
 
-// The server sends only the tasks this window can draw, so a database that
-// keeps growing does not make every poll heavier. A day of slack on each side:
-// a block anchored just outside the visible week still has to be known about.
-function weekWindow() {
-  return `from=${day(addDays(state.anchor, -1))}&to=${day(addDays(state.anchor, 7))}`;
+// Include a day on either side for spans anchored outside the view.
+function calendarWindow() {
+  const days = calendarDays();
+  return `from=${day(addDays(days[0], -1))}&to=${day(addDays(days[days.length - 1], 1))}`;
+}
+function calendarQuery() {
+  const params = new URLSearchParams(calendarWindow());
+  if (state.projectFilter) params.set("project", state.projectFilter);
+  if (state.tagFilter) params.set("tag", state.tagFilter);
+  return params.toString();
 }
 
 function say(text, bad = false) {
@@ -128,7 +151,7 @@ async function load() {
   const controller = new AbortController();
   loadController = controller;
   try {
-    const data = await api(`/api/tasks?${weekWindow()}`, "GET", undefined,
+    const data = await api(`/api/tasks?${calendarQuery()}`, "GET", undefined,
                            controller.signal);
     if (generation !== loadGeneration) return false;
     absorb(data);
@@ -146,7 +169,7 @@ async function load() {
 async function mutate(path, method, body) {
   if (mutationInFlight) return false;
   const view = viewGeneration;
-  const window = weekWindow();
+  const window = calendarQuery();
   ++loadGeneration;
   if (loadController) loadController.abort();
   loadController = null;
@@ -180,14 +203,25 @@ function absorb(data) {
   state.backlogTotal = Number.isInteger(data.backlogTotal)
     ? data.backlogTotal : data.backlog.length;
   state.backlogTruncated = Boolean(data.backlogTruncated);
+  const applied = data.backlogFilter || {};
+  state.backlogFilter = { project: applied.project || "", tag: applied.tag || "" };
   state.series = Object.fromEntries((data.series || []).map((s) => [s.uuid, s]));
+  const known = [...data.tasks, ...data.backlog, ...Object.values(state.series)];
+  // History and series names stay selectable without increasing active counts.
+  const choices = (values, field) => {
+    const counts = new Map(names(known, field).map((name) => [name, 0]));
+    for (const { name, count } of values) counts.set(name, count);
+    return [...counts].sort(([a], [b]) => a.localeCompare(b))
+      .map(([name, count]) => ({ name, count }));
+  };
+  state.projects = choices(data.projects || [], "project");
+  state.tags = choices(data.tags || [], "tags");
   state.now = new Date(data.now);
-  // Never re-render under a gesture: replaceChildren would detach the very
-  // node the pointer is holding.
+  // Rendering during a gesture would detach the captured node.
   if (!gesturing) render();
 }
 
-// --- geometry -------------------------------------------------------------
+// Geometry
 
 function spanOf(task) {
   const scheduled = task.scheduled ? new Date(task.scheduled) : null;
@@ -197,15 +231,12 @@ function spanOf(task) {
   return { from: new Date(+due - DEFAULT_SPAN * 60000), to: due };
 }
 
-// The day a block belongs to is the day of the field that anchors it, not the
-// day its drawn lead-in happens to start: a task due at 00:15 belongs to that
-// morning, not to the previous evening.
+// Due-only tasks belong to their due date even when their lead-in crosses midnight.
 function dayOf(task) { return new Date(task.scheduled || task.due); }
 
 function classesFor(task) {
   const out = ["block"];
   const due = task.due ? new Date(task.due) : null;
-  // The theme's own precedence: completed wins, then overdue, then due today.
   if (task.status === "completed") out.push("done");
   else if (due && due < state.now) out.push("overdue");
   else if (due && sameDay(due, state.now)) out.push("duetoday");
@@ -216,11 +247,160 @@ function classesFor(task) {
   return out;
 }
 
-// Marks a member of a series, projected or real, wherever it is drawn.
 function repeats(task) { return task.recur ? "↻ " : ""; }
 
-// Blocks and chips are divs -- a <button> may not contain block-level content
-// -- so the keyboard affordance has to be added by hand.
+function taskMeta(task) {
+  return [task.project, ...(task.tags || []).map((tag) => "+" + tag)]
+    .filter(Boolean).join(" ");
+}
+
+function addTaskMeta(node, task) {
+  const meta = taskMeta(task);
+  if (meta) node.append(cell("meta", meta));
+  const times = ["scheduled", "due"].filter((field) => task[field]).map((field) => {
+    const date = new Date(task[field]);
+    const time = task.allDay && minutesInto(date) === 0 ? "all-day" : hhmm(date);
+    return `${field} ${day(date)} ${time}`;
+  });
+  const label = [repeats(task) + task.description, ...times, meta].filter(Boolean).join(" · ");
+  node.title = label + (task.virtual ? " · projected from its series — not a task yet" : "");
+  node.setAttribute("aria-label", node.title);
+}
+
+function matchesFilters(task) {
+  return (!state.projectFilter || task.project === state.projectFilter) &&
+    (!state.tagFilter || (task.tags || []).includes(state.tagFilter));
+}
+
+function names(tasks, field) {
+  const out = new Set();
+  for (const task of tasks) {
+    for (const name of field === "tags" ? (task.tags || []) : [task.project]) {
+      if (name) out.add(name);
+    }
+  }
+  return [...out];
+}
+
+// Preserve list scroll and keyboard position when options have not changed.
+function unchanged(node, value) {
+  const signature = JSON.stringify(value);
+  if (node.dataset.signature === signature) return true;
+  node.dataset.signature = signature;
+  return false;
+}
+
+// Avoid repeated live-region announcements on polling.
+function setText(node, text) {
+  if (node.textContent !== text) node.textContent = text;
+}
+
+function filterOptions(id, values, selected, label) {
+  const select = el(id);
+  const options = [{ name: "", count: null }, ...values];
+  if (selected && !values.some((v) => v.name === selected)) {
+    options.push({ name: selected, count: 0 });
+  }
+  if (!unchanged(select, options)) {
+    select.replaceChildren(...options.map(({ name, count }) => {
+      const option = document.createElement("option");
+      option.value = name;
+      option.textContent = name ? `${name} (${count})` : label;
+      option.title = option.textContent;
+      return option;
+    }));
+  }
+  if (select.value !== selected) select.value = selected;
+}
+
+function drawFilters(byDay) {
+  filterOptions("filter-project", state.projects, state.projectFilter, "All projects");
+  filterOptions("filter-tag", state.tags, state.tagFilter, "All tags");
+  el("clear-filters").hidden = !state.projectFilter && !state.tagFilter;
+  let count = 0;
+  for (const tasks of byDay.values()) count += tasks.length;
+  const selected = [state.projectFilter, state.tagFilter && "+" + state.tagFilter].filter(Boolean);
+  setText(el("filter-summary"),
+    `${selected.length ? selected.join(" · ") + " · " : ""}${count} calendar task${count === 1 ? "" : "s"}`);
+  const projects = state.projects.map(({ name }) => name);
+  if (!unchanged(el("project-options"), projects)) {
+    el("project-options").replaceChildren(...projects.map((name) => {
+      const option = document.createElement("option");
+      option.value = name;
+      return option;
+    }));
+  }
+  drawTagSuggestions();
+}
+
+function typedTags() {
+  return el("f-tags").value.split(/\s+/).map((tag) => tag.replace(/^\+/, "")).filter(Boolean);
+}
+
+function partialTag() {
+  const value = el("f-tags").value;
+  if (/\s$/.test(value)) return "";
+  const word = value.split(/\s+/).at(-1).replace(/^\+/, "");
+  return state.tags.some(({ name }) => name === word) ? "" : word;
+}
+
+function tagSuggestions() {
+  const typed = new Set(typedTags());
+  const partial = partialTag().toLowerCase();
+  const prefix = ({ name }) => Number(name.toLowerCase().startsWith(partial));
+  return state.tags
+    .filter(({ name }) => !typed.has(name) && name.toLowerCase().includes(partial))
+    .sort((a, b) => prefix(b) - prefix(a) || b.count - a.count || a.name.localeCompare(b.name))
+    .slice(0, TAG_SUGGESTIONS);
+}
+
+function drawTagSuggestions() {
+  const suggestions = tagSuggestions().map(({ name }) => name);
+  if (unchanged(el("editor-tags"), [suggestions, mutationInFlight])) return;
+  el("editor-tags").replaceChildren(...suggestions.map((name) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = "+" + name;
+    button.disabled = mutationInFlight;
+    button.onclick = () => {
+      const tags = typedTags();
+      if (partialTag()) tags.pop();
+      if (!tags.includes(name)) tags.push(name);
+      el("f-tags").value = tags.join(" ") + " ";
+      drawTagSuggestions();
+      el("f-tags").focus();
+    };
+    return button;
+  }));
+}
+
+// Focus
+
+// Stable keys reconnect focus and editor openers after rendering.
+let focusable = new Map();
+
+function trackFocus(node, key) {
+  node.dataset.focusKey = key;
+  focusable.set(key, node);
+}
+
+// A projected occurrence shares its series' uuid; its due tells them apart.
+function taskKey(task) {
+  return task.virtual ? `task:${task.uuid}@${task.due}` : `task:${task.uuid}`;
+}
+
+function focusKey(node) {
+  const key = node && node.dataset && node.dataset.focusKey;
+  return key && focusable.get(key) === node ? key : null;
+}
+
+function refocus(key, preventScroll = false) {
+  const node = key && focusable.get(key);
+  if (!node || !node.isConnected) return false;
+  node.focus({ preventScroll });
+  return true;
+}
+
 function clickable(node, activate) {
   node.tabIndex = 0;
   node.setAttribute("role", "button");
@@ -231,22 +411,130 @@ function clickable(node, activate) {
   });
 }
 
-// --- render ---------------------------------------------------------------
+// Rendering
+
+function tasksByDay(days) {
+  const out = new Map(days.map((d) => [day(d), []]));
+  for (const task of state.tasks) {
+    if (state.view === "month" && task.status === "completed") continue;
+    if (!matchesFilters(task)) continue;
+    const list = out.get(day(dayOf(task)));
+    if (list) list.push(task);
+  }
+  return out;
+}
 
 function render() {
-  const days = Array.from({ length: 7 }, (_, i) => addDays(state.anchor, i));
-  const last = days[6];
+  const held = focusKey(document.activeElement);
+  focusable = new Map();
+  const days = calendarDays();
+  const byDay = tasksByDay(days);
+  const last = days[days.length - 1];
   const month = (d) => d.toLocaleDateString(undefined, { month: "short" });
-  el("range").textContent =
-    `${month(days[0])} ${days[0].getDate()} – ${month(last)} ${last.getDate()}, ${last.getFullYear()}`;
-
-  grid.replaceChildren(head(days), allDay(days), body(days));
-  drawBacklog();
-  place(days);
-  if (!grid.dataset.scrolled) {
-    grid.scrollTop = Math.max(0, (8 * hourPx()) - 20);   // open near the workday
-    grid.dataset.scrolled = "1";
+  const monthly = state.view === "month";
+  el("range").textContent = monthly
+    ? state.anchor.toLocaleDateString(undefined, { month: "long", year: "numeric" })
+    : `${month(days[0])} ${days[0].getDate()} – ${month(last)} ${last.getDate()}, ${last.getFullYear()}`;
+  for (const view of ["week", "month"]) {
+    el("view-" + view).setAttribute("aria-pressed", String(state.view === view));
   }
+  for (const [id, label, key] of [["prev", "Previous", "h"], ["next", "Next", "l"]]) {
+    el(id).setAttribute("aria-label", `${label} ${state.view}`);
+    el(id).title = `${label} ${state.view} (${key})`;
+  }
+  el("today").title = `This ${state.view} (t)`;
+  grid.setAttribute("aria-label", monthly ? "Month calendar" : "Week calendar");
+  grid.classList.toggle("monthly", monthly);
+  setText(el("hint"), HINTS[state.view]);
+  drawFilters(byDay);
+  drawBacklog();
+  if (monthly) {
+    grid.replaceChildren(drawMonth(days, byDay));
+  } else {
+    grid.replaceChildren(head(days), allDay(days, byDay), body(days));
+    place(days, byDay);
+    if (!grid.dataset.scrolled) {
+      grid.scrollTop = Math.max(0, (8 * hourPx()) - 20);
+      grid.dataset.scrolled = "1";
+    }
+  }
+  if (held) refocus(held, true);
+}
+
+function monthTime(task) {
+  if (task.allDay) return "all-day";
+  return task.scheduled ? hhmm(new Date(task.scheduled)) : `due ${hhmm(new Date(task.due))}`;
+}
+
+function drawMonth(days, byDay) {
+  const month = cell("month-grid", "");
+  const weekdays = cell("month-weekdays", "");
+  for (const d of days.slice(0, 7)) {
+    weekdays.append(cell("cell", d.toLocaleDateString(undefined, { weekday: "short" })));
+  }
+  month.append(weekdays);
+  const dates = cell("month-dates", "");
+  for (const d of days) {
+    const key = day(d);
+    const box = cell("month-day", "");
+    box.dataset.date = key;
+    if (d.getMonth() !== state.anchor.getMonth()) box.classList.add("outside");
+    if ([0, 6].includes(d.getDay())) box.classList.add("weekend");
+    if (sameDay(d, state.now)) box.classList.add("today");
+    const header = cell("month-day-head", "");
+    const date = document.createElement("button");
+    date.type = "button";
+    date.className = "month-date";
+    date.textContent = d.getDate() === 1
+      ? d.toLocaleDateString(undefined, { month: "short", day: "numeric" }) : String(d.getDate());
+    date.title = `Open week of ${key}`;
+    const fullDate = d.toLocaleDateString(undefined, { dateStyle: "full" });
+    date.setAttribute("aria-label", `${fullDate} — open week`);
+    if (sameDay(d, state.now)) date.setAttribute("aria-current", "date");
+    date.onclick = () => showWeek(d);
+    trackFocus(date, `date:${key}`);
+    const add = document.createElement("button");
+    add.type = "button";
+    add.className = "month-add";
+    add.textContent = "+";
+    add.title = `New task on ${key}`;
+    add.setAttribute("aria-label", add.title);
+    add.onclick = () => newTask(d, add);
+    trackFocus(add, `add:${key}`);
+    header.append(date, add);
+    box.append(header);
+    const tasks = [...byDay.get(key)]
+      .sort((a, b) => Number(Boolean(b.allDay)) - Number(Boolean(a.allDay)) ||
+        dayOf(a) - dayOf(b) || a.description.localeCompare(b.description));
+    const shown = tasks.length > MONTH_VISIBLE ? tasks.slice(0, MONTH_VISIBLE - 1) : tasks;
+    for (const task of shown) {
+      const block = cell(classesFor(task).join(" ") + " month-task", "");
+      block.dataset.uuid = task.uuid;
+      block.append(cell("when", repeats(task) + monthTime(task)),
+                   cell("what", task.description));
+      addTaskMeta(block, task);
+      const activate = () => openPanel(task, block);
+      block.onclick = activate;
+      clickable(block, activate);
+      trackFocus(block, taskKey(task));
+      box.append(block);
+    }
+    const hidden = tasks.length - shown.length;
+    if (hidden) {
+      const more = document.createElement("button");
+      more.type = "button";
+      more.className = "month-more";
+      more.textContent = `+${hidden} more`;
+      more.title = `Open week of ${key} to see all ${tasks.length} tasks`;
+      more.setAttribute("aria-label", `${hidden} more tasks on ${fullDate} — open week`);
+      more.onclick = () => showWeek(d);
+      trackFocus(more, `more:${key}`);
+      box.append(more);
+    }
+    dates.append(box);
+  }
+  month.append(dates);
+  return month;
 }
 
 function head(days) {
@@ -260,6 +548,7 @@ function head(days) {
     dow.className = "dow";
     dow.textContent = d.toLocaleDateString(undefined, { weekday: "short" });
     const num = document.createElement("div");
+    num.className = "date";
     num.textContent = d.getDate();
     box.append(dow, num);
     row.append(box);
@@ -267,22 +556,23 @@ function head(days) {
   return row;
 }
 
-function allDay(days) {
+function allDay(days, byDay) {
   const row = document.createElement("div");
   row.className = "cols allday-row";
   row.append(cell("label", "all-day"));
   for (const d of days) {
     const box = cell("cell", "");
-    for (const task of state.tasks) {
+    for (const task of byDay.get(day(d))) {
       if (!task.allDay) continue;
-      if (!sameDay(dayOf(task), d)) continue;
       const chip = document.createElement("div");
       chip.className = classesFor(task).join(" ");
       chip.style.position = "static";
-      chip.textContent = repeats(task) + task.description;
+      chip.append(cell("what", repeats(task) + task.description));
+      addTaskMeta(chip, task);
       const activate = () => openPanel(task, chip);
       chip.onclick = activate;
       clickable(chip, activate);
+      trackFocus(chip, taskKey(task));
       box.append(chip);
     }
     row.append(box);
@@ -335,9 +625,7 @@ function hourPx() {
   return slot ? slot.offsetHeight : 48;
 }
 
-// Overlapping blocks share the width of their column instead of hiding each
-// other. Only a cluster -- a chain of overlaps -- narrows, so one busy hour
-// does not squeeze the rest of the day.
+// Only connected groups of overlapping blocks share column width.
 function lanes(items) {
   const sorted = [...items].sort((a, b) => a.startMin - b.startMin ||
                                            a.endMin - b.endMin);
@@ -361,36 +649,32 @@ function lanes(items) {
   return out;
 }
 
-function place(days) {
+function place(days, byDay) {
   const columns = [...grid.querySelectorAll(".day")];
-  const perDay = days.map(() => []);
-  for (const task of state.tasks) {
-    if (task.allDay) continue;
-    const index = days.findIndex((d) => sameDay(d, dayOf(task)));
-    if (index < 0) continue;
-    const { from, to } = spanOf(task);
-    const midnight = days[index];
-    // Clamped to the column it is drawn in, so a span beginning the evening
-    // before -- or running past midnight -- stays inside its own day.
-    const startMin = Math.max(0, Math.round(wallMinutes(from, midnight)));
-    const endMin = Math.min(24 * 60, Math.round(wallMinutes(to, midnight)));
-    perDay[index].push({ task, from, to, startMin, endMin });
-  }
-  perDay.forEach((items, index) => {
-    for (const item of lanes(items)) draw(item, columns, index);
+  const hourHeight = hourPx();
+  days.forEach((midnight, index) => {
+    const items = [];
+    for (const task of byDay.get(day(midnight))) {
+      if (task.allDay) continue;
+      const { from, to } = spanOf(task);
+      // Clip spans to their anchoring day.
+      const startMin = Math.max(0, Math.round(wallMinutes(from, midnight)));
+      const endMin = Math.min(24 * 60, Math.round(wallMinutes(to, midnight)));
+      items.push({ task, from, to, startMin, endMin });
+    }
+    for (const item of lanes(items)) draw(item, columns, index, hourHeight);
   });
 }
 
-function draw(item, columns, index) {
+function draw(item, columns, index, hourHeight) {
   const { task, from, to, startMin, endMin, lane, width } = item;
   const block = document.createElement("div");
   block.className = classesFor(task).join(" ");
   block.dataset.uuid = task.uuid;
-  // Where it is drawn, which is what a drag measures from -- it can differ
-  // from the task's own times when the span was clamped to the column.
+  // Drag geometry uses the clipped span; task times may extend past midnight.
   block.dataset.startMin = String(startMin);
-  block.style.top = `${startMin / 60 * hourPx()}px`;
-  block.style.height = `${Math.max(18, (endMin - startMin) / 60 * hourPx())}px`;
+  block.style.top = `${startMin / 60 * hourHeight}px`;
+  block.style.height = `${Math.max(18, (endMin - startMin) / 60 * hourHeight)}px`;
   block.style.left = `calc(${lane * width}% + 2px)`;
   block.style.width = `calc(${width}% - 4px)`;
   block.style.right = "auto";
@@ -402,13 +686,12 @@ function draw(item, columns, index) {
   what.className = "what";
   what.textContent = task.description;
   block.append(when, what);
+  addTaskMeta(block, task);
 
   const activate = () => openPanel(task, block);
   clickable(block, activate);
+  trackFocus(block, taskKey(task));
   if (task.virtual) {
-    // Nothing to move or resize: Taskwarrior has not created it yet. A click
-    // opens its series instead.
-    block.title = "projected from its series — not a task yet";
     block.onclick = activate;
   } else {
     const grip = document.createElement("div");
@@ -423,38 +706,39 @@ function draw(item, columns, index) {
 function drawBacklog() {
   const box = el("backlog");
   box.replaceChildren();
-  const count = state.backlogTruncated
+  const filtered = Boolean(state.projectFilter || state.tagFilter);
+  // Narrow stale backlog data until the server returns the selected filter.
+  const current = state.backlogFilter.project === state.projectFilter &&
+                  state.backlogFilter.tag === state.tagFilter;
+  const tasks = state.backlog.filter(matchesFilters);
+  const total = state.backlogTruncated
     ? `${state.backlog.length} of ${state.backlogTotal}`
     : String(state.backlogTotal);
-  el("backlog-title").textContent = `backlog — undated (${count})`;
-  for (const task of state.backlog) {
+  const count = current ? total + (filtered ? " matching" : "") : "updating…";
+  setText(el("backlog-title"), `backlog — undated (${count})`);
+  for (const task of tasks) {
     const chip = document.createElement("div");
     chip.className = "chip";
     if (task.priority) chip.style.borderLeftColor =
       { H: "var(--magenta)", M: "var(--blue)", L: "var(--edge)" }[task.priority];
     const what = document.createElement("div");
     what.textContent = task.description;
-    const meta = document.createElement("div");
-    meta.className = "meta";
-    meta.textContent = [task.project, ...(task.tags || []).map((t) => "+" + t)]
-      .filter(Boolean).join(" ");
-    chip.append(what, meta);
+    chip.append(what);
+    addTaskMeta(chip, task);
     const activate = () => openPanel(task, chip);
     chip.onclick = activate;
     clickable(chip, activate);
+    trackFocus(chip, taskKey(task));
     box.append(chip);
   }
+  if (current && filtered && !tasks.length) box.append(cell("note", "No matching undated tasks."));
 }
 
-// --- dragging -------------------------------------------------------------
+// Dragging
 
-// A gesture owns the pointer until it ends, and nothing may re-render the grid
-// while one is in flight.
 let gesturing = false;
 
-// pointercancel matters as much as pointerup: the browser fires it when the
-// captured node goes away, and without it the listeners and the flag above
-// would leak, leaving the poll switched off for good.
+// Cancellation must release listeners and resume polling just like pointerup.
 function capture(node, ev, { move, finish }) {
   gesturing = true;
   const onMove = (e) => move(e);
@@ -516,7 +800,6 @@ function beginMove(ev, block, task, columns) {
       const patch = {};
       if (task.scheduled) {
         patch.scheduled = iso(target);
-        // Preserve the full duration across days and DST changes.
         if (task.due) patch.due = iso(new Date(+new Date(task.due) + (target - anchor)));
       } else {
         patch.due = iso(target);
@@ -547,9 +830,7 @@ function beginResize(ev, block, task) {
         block.style.height = `${startHeight}px`;
         return;
       }
-      // Resizing means "this ends later", which is the due field. It is
-      // measured from where the block is drawn, so the bottom edge lands
-      // where it was dragged to.
+      // Resize from the drawn edge, which may be clipped.
       const end = new Date(column.dataset.date + "T00:00:00");
       end.setMinutes(startMin + span);
       mutate(`/api/task/${task.uuid}`, "POST", { due: iso(end) });
@@ -564,8 +845,7 @@ function beginCreate(ev, column, when) {
   const ghost = document.createElement("div");
   ghost.className = "block ghost";
   ghost.style.top = `${startMin / 60 * hourPx()}px`;
-  // The same span a click with no drag commits to, so the ghost never
-  // promises one length and creates another.
+  // Keep the preview consistent with the span created by a click.
   let endMin = startMin + DEFAULT_SPAN;
   ghost.style.height = `${DEFAULT_SPAN / 60 * hourPx()}px`;
   column.append(ghost);
@@ -587,24 +867,18 @@ function beginCreate(ev, column, when) {
   });
 }
 
-// --- detail panel ---------------------------------------------------------
+// Editor
 
-// What opened the panel, so focus has somewhere to go back to when it closes.
 let opener = null;
-// The scheduled value set aside while repeat is filled in, so clearing repeat
-// again gives it back.
+let openerKey = null;
 let heldScheduled = "";
 
-// What the editor holds decides what it may change:
-//   task        a plain task, or one being created
-//   occurrence  one occurrence Taskwarrior has created from a series
-//   series      the series itself: its template and its pending occurrences
+// Modes: task, occurrence, or series (template and pending occurrences).
 function modeOf(task) {
   if (task.virtual || task.status === "recurring") return "series";
   return task.series ? "occurrence" : "task";
 }
 
-// The template behind whatever the editor holds, when it is known.
 function seriesOf(task) {
   if (!task) return null;
   if (task.status === "recurring") return task;
@@ -698,11 +972,10 @@ function updateMutationControls() {
 function setMutationBusy(busy) {
   mutationInFlight = busy;
   updateMutationControls();
+  drawTagSuggestions();
 }
 
-// Taskwarrior repeats a task from its due and copies scheduled onto every
-// occurrence unchanged, so anything that repeats is given no scheduled; and
-// only a series itself has a period and an end to edit.
+// Recurrence advances due but copies scheduled unchanged; only series edit the period.
 function syncRepeat() {
   const mode = state.mode;
   const repeating = mode !== "task" || Boolean(el("f-recur").value.trim());
@@ -732,15 +1005,16 @@ function syncRepeat() {
 
 function openPanel(task, from = null) {
   const mode = modeOf(task);
-  // A projected occurrence is not a task yet; what it opens is its series.
   if (task.virtual) task = seriesOf(task) || task;
   opener = from;
+  openerKey = (from && from.dataset && from.dataset.focusKey) || null;
   state.mode = mode;
   state.selected = task.uuid;
   state.draft = task;
   el("f-desc").value = task.description || "";
   el("f-project").value = task.project || "";
   el("f-tags").value = (task.tags || []).join(" ");
+  drawTagSuggestions();
   el("f-priority").value = task.priority || "";
   el("f-scheduled").value = task.scheduled ? isoMinute(new Date(task.scheduled)) : "";
   el("f-scheduled").disabled = false;
@@ -766,13 +1040,15 @@ function closePanel() {
   state.mode = "task";
   updateMutationControls();
   if (opener && opener.isConnected) opener.focus();
+  else refocus(openerKey);
   opener = null;
+  openerKey = null;
 }
 
-function newTask() {
+function newTask(date = null, from = el("new")) {
   openPanel({ uuid: null, description: "", project: "", tags: [],
               priority: "", remind: "", recur: "", until: null,
-              scheduled: null, due: null }, el("new"));
+              scheduled: null, due: date ? iso(date) : null }, from);
 }
 
 panel.addEventListener("cancel", (ev) => {
@@ -793,14 +1069,13 @@ function fromPanel() {
   const fields = {
     description: el("f-desc").value.trim(),
     project: el("f-project").value.trim(),
-    tags: el("f-tags").value.split(/\s+/).filter(Boolean),
+    tags: typedTags(),
     priority: el("f-priority").value,
     due: stamp("f-due"),
     remind: el("f-remind").value.trim(),
   };
   const recur = repeatValue();
-  // An occurrence keeps its series' period and end, and whatever scheduled
-  // Taskwarrior copied onto it.
+  // Preserve recurrence fields inherited by an occurrence.
   if (state.mode === "occurrence") return fields;
   if (state.mode === "series") {
     return seriesChanges({ ...fields, recur, until: stamp("f-until") });
@@ -809,9 +1084,7 @@ function fromPanel() {
   return { ...fields, scheduled: "", recur, until: stamp("f-until") };
 }
 
-// A series edit reaches every pending occurrence, so it carries only what was
-// changed: an occurrence renamed on its own keeps its name when the series is
-// given a new period.
+// Send only changed fields so series edits preserve occurrence overrides.
 function seriesChanges(fields) {
   const was = state.draft;
   const minute = (value) => (value ? isoMinute(new Date(value)) : "");
@@ -894,23 +1167,101 @@ el("drop-series").onclick = async () => {
   if (await mutate(`/api/task/${template.uuid}/delete-series`, "POST")) closePanel();
 };
 
-// --- navigation -----------------------------------------------------------
+// Navigation
 
-// The frame and the week label move at once; the blocks for that week follow,
-// because the server only sends the window being looked at.
-function showWeek(anchor) {
+function setPeriod(date, view) {
+  if (state.view !== view) {
+    delete grid.dataset.scrolled;
+    grid.scrollTop = 0;
+  }
+  state.view = view;
+  state.focusDate = new Date(date);
+  state.anchor = view === "month" ? startOfMonth(date) : startOfWeek(date);
+}
+
+function viewChanged() {
   viewGeneration += 1;
-  state.anchor = anchor;
-  render();
+  saveHash();
+  if (!gesturing) render();
   load();
 }
-function shift(weeks) { showWeek(addDays(state.anchor, weeks * 7)); }
+
+function showPeriod(date, view = state.view) {
+  if (gesturing) return;
+  setPeriod(date, view);
+  viewChanged();
+}
+function showWeek(anchor) { showPeriod(anchor, "week"); }
+function setFilters(project, tag) {
+  state.projectFilter = project;
+  state.tagFilter = tag;
+  viewChanged();
+}
+
+// URL state
+
+function parseDay(text) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text || "");
+  if (!match) return null;
+  const out = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  return day(out) === text ? out : null;
+}
+
+function readHash() {
+  const params = new URLSearchParams(location.hash.slice(1));
+  setPeriod(parseDay(params.get("date")) || new Date(),
+            params.get("view") === "month" ? "month" : "week");
+  state.projectFilter = params.get("project") || "";
+  state.tagFilter = params.get("tag") || "";
+}
+
+// Omit the current period so a later reload still follows today.
+function saveHash() {
+  const params = new URLSearchParams();
+  if (state.view !== "week") params.set("view", state.view);
+  const today = new Date();
+  const current = state.view === "month" ? startOfMonth(today) : startOfWeek(today);
+  if (!sameDay(state.anchor, current)) params.set("date", day(state.focusDate));
+  if (state.projectFilter) params.set("project", state.projectFilter);
+  if (state.tagFilter) params.set("tag", state.tagFilter);
+  const hash = params.toString() ? `#${params}` : "";
+  if (location.hash === hash) return;
+  try {
+    history.replaceState(null, "", hash || location.pathname + location.search);
+  } catch (err) {
+    // URL persistence is optional.
+  }
+}
+function setView(view) {
+  if (state.view !== view) showPeriod(state.focusDate, view);
+}
+function shift(steps) {
+  showPeriod(state.view === "month"
+    ? new Date(state.anchor.getFullYear(), state.anchor.getMonth() + steps, 1)
+    : addDays(state.anchor, steps * 7));
+}
 
 el("prev").onclick = () => shift(-1);
 el("next").onclick = () => shift(1);
-el("today").onclick = () => showWeek(startOfWeek(new Date()));
-el("new").onclick = newTask;
+el("today").onclick = () => showPeriod(new Date());
+el("view-week").onclick = () => setView("week");
+el("view-month").onclick = () => setView("month");
+el("new").onclick = () => newTask();
 el("refresh").onclick = load;
+el("filter-project").addEventListener("change", () =>
+  setFilters(el("filter-project").value, state.tagFilter));
+el("filter-tag").addEventListener("change", () =>
+  setFilters(state.projectFilter, el("filter-tag").value));
+el("clear-filters").onclick = () => {
+  setFilters("", "");
+  el("filter-project").focus();
+};
+el("f-tags").addEventListener("input", drawTagSuggestions);
+window.addEventListener("hashchange", () => {
+  if (gesturing) return;
+  readHash();
+  viewChanged();
+});
 
 document.addEventListener("keydown", (ev) => {
   if (panel.open) {
@@ -920,19 +1271,27 @@ document.addEventListener("keydown", (ev) => {
     }
     return;
   }
+  if (ev.ctrlKey || ev.metaKey || ev.altKey || ev.target?.isContentEditable ||
+      ["INPUT", "TEXTAREA", "SELECT"].includes(ev.target?.tagName)) return;
   if (ev.key === "h") shift(-1);
   else if (ev.key === "l") shift(1);
-  else if (ev.key === "t") showWeek(startOfWeek(new Date()));
+  else if (ev.key === "t") showPeriod(new Date());
+  else if (ev.key === "w") setView("week");
+  else if (ev.key === "m") setView("month");
   else if (ev.key === "r") load();
   else if (ev.key === "n") newTask();
   else if (ev.key === "Escape") closePanel();
 });
 
-// Someone else -- taskwarrior-tui, the CLI -- may be writing to the same
-// database, so re-read on a slow tick rather than trusting our own last write.
+// Pick up external edits when no editor or gesture is active.
+function refreshIfIdle() {
+  if (document.hidden || gesturing || panel.open || mutationInFlight || loadController) return;
+  return load();
+}
+
+readHash();
+render();
 load();
 connectSession();
-setInterval(() => {
-  if (gesturing || panel.open || mutationInFlight || loadController) return;
-  load();
-}, 15000);
+document.addEventListener("visibilitychange", refreshIfIdle);
+setInterval(refreshIfIdle, 15000);

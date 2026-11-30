@@ -67,8 +67,6 @@ class ValidationTests(unittest.TestCase):
                 self.assertIn(f"recur:{period}",
                               app.field_args({"recur": period,
                                               "due": "2026-09-07T10:00:00"}))
-        # hourly is no Taskwarrior period at all, and the rest would reach
-        # the CLI as syntax rather than as a period.
         for period in ("hourly", "0d", "1000d", "2 w", "P1W", "weekly;",
                        "WEEKLY", "3", "d"):
             with self.subTest(period=period), self.assertRaises(app.Refused):
@@ -82,7 +80,6 @@ class ValidationTests(unittest.TestCase):
             app.field_args({"recur": "weekly", "due": ""})
         with self.assertRaisesRegex(app.Refused, "needs a due"):
             app.add_args({"description": "sync", "recur": "weekly"})
-        # Clearing scheduled alongside is exactly what the editor sends.
         self.assertEqual(
             app.add_args({"description": "sync", "recur": "weekly", "scheduled": "",
                           "due": "2026-09-07T10:00:00",
@@ -113,8 +110,8 @@ class ValidationTests(unittest.TestCase):
 
     def test_query_window_is_strict(self):
         self.assertEqual(
-            app.want_window("from=2026-09-07&to=2026-09-13"),
-            (date(2026, 9, 7), date(2026, 9, 13)),
+            app.want_view("from=2026-09-07&to=2026-09-13"),
+            ((date(2026, 9, 7), date(2026, 9, 13)), app.NO_FILTER),
         )
         for query in (
             "from=&to=",
@@ -123,7 +120,28 @@ class ValidationTests(unittest.TestCase):
             "&".join(f"extra{index}=yes" for index in range(9)),
         ):
             with self.subTest(query=query), self.assertRaises(app.Refused):
-                app.want_window(query)
+                app.want_view(query)
+
+    def test_query_window_is_capped_beyond_the_month_view(self):
+        self.assertEqual(app.want_view("from=2026-02-22&to=2026-04-06")[0],
+                         (date(2026, 2, 22), date(2026, 4, 6)))
+        self.assertEqual(app.want_view("from=2026-01-01&to=2026-03-03")[0][1],
+                         date(2026, 3, 3))
+        with self.assertRaisesRegex(app.Refused, "longer than 62 days"):
+            app.want_view("from=2026-01-01&to=2026-03-04")
+        with self.assertRaisesRegex(app.Refused, "longer than"):
+            app.want_view("from=1900-01-01&to=2100-01-01")
+
+    def test_query_backlog_filter_takes_exact_names_once(self):
+        self.assertEqual(
+            app.want_view("from=2026-09-07&to=2026-09-13&project=home+lab&tag=n%C3%A4chste"),
+            ((date(2026, 9, 7), date(2026, 9, 13)), ("home lab", "nächste")),
+        )
+        self.assertEqual(app.want_view("project=&tag=")[1], app.NO_FILTER)
+        self.assertEqual(app.want_view("tag=next"), (None, ("", "next")))
+        for query in ("project=a&project=b", "tag=a%0Ab", "project=" + "x" * 513):
+            with self.subTest(query=query[:40]), self.assertRaises(app.Refused):
+                app.want_view(query)
 
 
 class CollectionTests(unittest.TestCase):
@@ -135,7 +153,7 @@ class CollectionTests(unittest.TestCase):
         self.assertIn("scheduled.after:2026-09-06", filters[1])
         self.assertIn("due.after:2026-09-06", filters[1])
         combined = app.collection_filters((date(2026, 9, 7), date(2026, 9, 13)))
-        self.assertIn("status:pending and scheduled.none: and due.none:", combined[1])
+        self.assertIn("( status:pending or status:waiting )", combined[1])
 
     def test_backlog_limit_is_reported_instead_of_silent(self):
         backlog = [
@@ -153,6 +171,102 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual(result["backlogTotal"], 105)
         self.assertTrue(result["backlogTruncated"])
         self.assertEqual(result["backlog"][0]["description"], "task 104")
+
+    def test_backlog_keeps_export_order_for_tied_and_invalid_urgency(self):
+        values = ["bad", "nan", "inf", "-inf", None, -4, 9, "9", 9.0, 0]
+        source = [{"status": "pending", "description": f"task {index}", "urgency": value}
+                  for index, value in enumerate(values)]
+        with patch.object(app, "export_tasks", return_value=source):
+            with patch.object(app, "MAX_BACKLOG", 6):
+                result = app.collect()
+        self.assertEqual([task["description"] for task in result["backlog"]],
+                         ["task 6", "task 7", "task 8", "task 0", "task 1", "task 2"])
+        self.assertEqual(result["backlogTotal"], 10)
+        self.assertTrue(result["backlogTruncated"])
+
+    def test_project_and_tag_counts_cover_all_active_tasks_before_truncation(self):
+        source = [
+            {"status": "pending", "project": "work", "tags": ["next", "next"]},
+            {"status": "waiting", "project": "work", "tags": ["later"],
+             "due": stamp(2027, 1, 1)},
+            {"status": "pending", "project": "home", "tags": ["next", "later"],
+             "due": stamp(2026, 9, 8)},
+            {"status": "completed", "project": "archived", "tags": ["old"],
+             "due": stamp(2026, 9, 8)},
+            {"status": "deleted", "project": "removed", "tags": ["removed"]},
+            {"status": "recurring", "project": "template", "tags": ["series"],
+             "recur": "daily", "due": stamp(2026, 9, 8)},
+        ]
+        with patch.object(app, "export_tasks", return_value=source) as export:
+            with patch.object(app, "MAX_BACKLOG", 0):
+                result = app.collect((date(2026, 9, 7), date(2026, 9, 13)))
+        export.assert_called_once_with(
+            app.collection_filters((date(2026, 9, 7), date(2026, 9, 13)))
+        )
+        self.assertEqual(result["projects"], [
+            {"name": "home", "count": 1}, {"name": "work", "count": 2},
+        ])
+        self.assertEqual(result["tags"], [
+            {"name": "later", "count": 2}, {"name": "next", "count": 2},
+        ])
+        self.assertEqual(result["backlog"], [])
+        self.assertEqual(result["backlogTotal"], 1)
+        self.assertTrue(result["backlogTruncated"])
+        self.assertFalse(any(task["project"] == "work" for task in result["tasks"]))
+        self.assertEqual(sum(task["virtual"] for task in result["tasks"]), 6)
+
+    def test_backlog_filter_applies_before_the_cap(self):
+        def undated(index, project, tags):
+            return {"uuid": f"00000000-0000-4000-8000-{index:012d}",
+                    "description": f"task {index}", "status": "pending",
+                    "urgency": index, "project": project, "tags": tags}
+
+        # Matching lab tasks fall below the unfiltered cap.
+        source = [undated(1000 + index, "home", ["next"]) for index in range(100)]
+        source += [undated(index, "lab", ["next"] if index % 2 else ["read"])
+                   for index in range(6)]
+        source.append({"status": "waiting", "project": "lab", "tags": ["next"],
+                       "description": "waiting is not backlog"})
+        window = (date(2026, 9, 7), date(2026, 9, 13))
+        with patch.object(app, "export_tasks", return_value=source):
+            unfiltered = app.collect(window)
+            lab = app.collect(window, ("lab", ""))
+            lab_next = app.collect(window, ("lab", "next"))
+            tag_only = app.collect(window, ("", "read"))
+        self.assertFalse(any(task["project"] == "lab" for task in unfiltered["backlog"]))
+        self.assertEqual(unfiltered["backlogFilter"], {"project": "", "tag": ""})
+        self.assertEqual([task["description"] for task in lab["backlog"]],
+                         [f"task {index}" for index in range(5, -1, -1)])
+        self.assertEqual((lab["backlogTotal"], lab["backlogTruncated"]), (6, False))
+        self.assertEqual(lab["backlogFilter"], {"project": "lab", "tag": ""})
+        self.assertEqual([task["description"] for task in lab_next["backlog"]],
+                         ["task 5", "task 3", "task 1"])
+        self.assertEqual(tag_only["backlogTotal"], 3)
+        self.assertEqual(lab["projects"], unfiltered["projects"])
+        self.assertEqual(lab["projects"], [{"name": "home", "count": 100},
+                                           {"name": "lab", "count": 7}])
+
+    def test_backlog_filter_matches_names_exactly(self):
+        source = [
+            {"status": "pending", "project": "lab.sub", "tags": ["next"]},
+            {"status": "pending", "project": "Lab", "tags": ["Next"]},
+            {"status": "pending", "project": "lab", "tags": "next"},
+        ]
+        with patch.object(app, "export_tasks", return_value=source):
+            self.assertEqual(app.collect(None, ("lab", ""))["backlogTotal"], 1)
+            self.assertEqual(app.collect(None, ("", "next"))["backlogTotal"], 1)
+            self.assertEqual(app.collect(None, ("lab", "next"))["backlogTotal"], 0)
+
+    def test_project_and_tag_inventory_accepts_unassigned_and_malformed_metadata(self):
+        source = [
+            {"status": "pending"},
+            {"status": "waiting", "project": None, "tags": "next"},
+            {"status": "pending", "project": [], "tags": [None, {}, "", "ok"]},
+        ]
+        with patch.object(app, "export_tasks", return_value=source):
+            result = app.collect(None)
+        self.assertEqual(result["projects"], [])
+        self.assertEqual(result["tags"], [{"name": "ok", "count": 1}])
 
     def test_malformed_task_output_is_a_gateway_error(self):
         with patch.object(app, "run_task", return_value="not json"):
@@ -174,6 +288,13 @@ class MutationTests(unittest.TestCase):
                 result = app.change_task([call], None)
         self.assertEqual(result, {"saved": True, "refreshError": "export failed"})
         run.assert_called_once_with(call, write=True)
+
+    def test_readback_after_a_write_keeps_the_backlog_filter(self):
+        window = (date(2026, 9, 7), date(2026, 9, 13))
+        with patch.object(app, "run_task"):
+            with patch.object(app, "collect", return_value={}) as collect:
+                app.change_task([["add", "--", "one task"]], window, ("lab", "next"))
+        collect.assert_called_once_with(window, ("lab", "next"))
 
     def test_write_failure_still_raises_without_readback(self):
         with patch.object(app, "run_task", side_effect=app.TaskError("write failed")):
@@ -221,8 +342,6 @@ class RecurrenceTests(unittest.TestCase):
         )
 
     def test_a_month_end_clamp_sticks_to_later_months(self):
-        # Taskwarrior steps from the last date, not from the first, so after
-        # February the 31st never comes back.
         self.assertEqual(
             self.project("monthly", stamp(2027, 1, 31, 9), date(2027, 1, 1),
                          date(2027, 4, 30)),
@@ -243,7 +362,6 @@ class RecurrenceTests(unittest.TestCase):
         )
 
     def test_yearly_and_1y_differ_across_a_leap_day(self):
-        # yearly is a calendar step; 1y is a flat 365 days.
         self.assertEqual(
             self.project("yearly", stamp(2027, 3, 1, 9), date(2027, 1, 1),
                          date(2028, 12, 31)),
@@ -286,7 +404,6 @@ class RecurrenceTests(unittest.TestCase):
                                               date(2026, 9, 1), date(2026, 9, 30))), 3)
 
     def test_daylight_saving_moves_a_daily_but_not_a_monthly_series(self):
-        # Seconds for one, wall-clock fields for the other, as in recur.cpp.
         with LocalZone("America/New_York"):
             self.assertEqual(
                 self.project("daily", stamp(2026, 3, 7, 10), date(2026, 3, 7),
@@ -311,7 +428,7 @@ class SeriesCollectionTests(unittest.TestCase):
             "uuid": "44444444-4444-4444-8444-444444444444", "status": "pending",
             "description": "series", "recur": "weekly", "parent": SERIES,
             "imask": 0, "due": stamp(2026, 9, 7, 10),
-            # Copied from the template, as Taskwarrior does: weeks stale.
+            # Taskwarrior copies scheduled unchanged.
             "scheduled": stamp(2026, 8, 1, 9),
         }
         source = [template("weekly", stamp(2026, 9, 7, 10), mask="-"), occurrence]

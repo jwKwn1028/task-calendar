@@ -115,7 +115,7 @@ class BrowserLifecycleTests(unittest.TestCase):
         started, release = threading.Event(), threading.Event()
         result = []
 
-        def write(calls, window):
+        def write(calls, window, backlog_filter):
             started.set()
             release.wait(timeout=2)
             return {"saved": True}

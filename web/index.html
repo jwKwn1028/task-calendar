@@ -10,6 +10,10 @@
 <div id="app">
   <header>
     <h1>task-calendar</h1>
+    <div class="view-switch" role="group" aria-label="Calendar view">
+      <button type="button" id="view-week" aria-pressed="true" title="Week view (w)">week</button>
+      <button type="button" id="view-month" aria-pressed="false" title="Month view (m)">month</button>
+    </div>
     <button type="button" id="prev" aria-label="Previous week" title="Previous week (h)">←</button>
     <button type="button" id="today" title="This week (t)">today</button>
     <button type="button" id="next" aria-label="Next week" title="Next week (l)">→</button>
@@ -19,7 +23,20 @@
     <button type="button" id="refresh" title="Reload from task (r)">reload</button>
   </header>
 
-  <aside id="side" aria-labelledby="backlog-title">
+  <aside id="side" aria-label="Projects, tags, and backlog">
+    <section class="filters" aria-label="Filter tasks">
+      <label for="filter-project">projects</label>
+      <select id="filter-project" size="5" aria-describedby="inventory-note">
+        <option value="">All projects</option>
+      </select>
+      <label for="filter-tag">tags</label>
+      <select id="filter-tag" size="5" aria-describedby="inventory-note">
+        <option value="">All tags</option>
+      </select>
+      <p id="inventory-note" class="note">Counts: pending and waiting tasks, all dates.</p>
+      <button type="button" id="clear-filters" hidden>clear filters</button>
+      <p id="filter-summary" class="note" role="status" aria-live="polite"></p>
+    </section>
     <h2 id="backlog-title">backlog — undated</h2>
     <div id="backlog"></div>
   </aside>
@@ -34,9 +51,11 @@
   <label for="f-desc">description</label>
   <textarea id="f-desc"></textarea>
   <label for="f-project">project</label>
-  <input id="f-project" autocomplete="off">
+  <input id="f-project" autocomplete="off" list="project-options">
+  <datalist id="project-options"></datalist>
   <label for="f-tags">tags — space separated</label>
   <input id="f-tags" autocomplete="off">
+  <div id="editor-tags" aria-label="Add an existing tag"></div>
   <label for="f-priority">priority</label>
   <select id="f-priority">
     <option value="">none</option>
@@ -104,6 +123,6 @@
   </div>
 </dialog>
 
-<div id="hint">drag to move · drag the bottom edge to set due · new task or drag empty space to create · click to edit · set repeat for a series</div>
+<div id="hint"></div>
 
 <script src="/assets/app.js"></script>
