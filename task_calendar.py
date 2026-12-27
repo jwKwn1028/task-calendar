@@ -10,6 +10,7 @@ import math
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -70,6 +71,8 @@ EDITABLE_FIELDS = {
     "remind",
     "tags",
 }
+# Separate classes before Python 3.10; socket reads and writes raise the second.
+TIMEOUTS = (TimeoutError, socket.timeout)
 MAX_TEXT = 512
 MAX_BODY = 64 * 1024
 MAX_BACKLOG = 100
@@ -592,7 +595,7 @@ def change_task(calls, window, backlog_filter=NO_FILTER):
 class CalendarServer(ThreadingHTTPServer):
     """Stay alive while a browser tab is connected, allowing time to reload."""
 
-    close_grace = 1
+    close_grace: float = 1
     session_tick = 0.5
 
     def __init__(self, address, handler, *, stay_open=False):
@@ -629,19 +632,21 @@ class CalendarServer(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
+    # Only CalendarServer creates this handler.
+    server: CalendarServer  # ty: ignore[incompatible-mutable-override]
     server_version = "task-calendar"
     sys_version = ""
     protocol_version = "HTTP/1.1"
     timeout = 30
     token = ""
-    hosts = ()
-    allowed_origins = ()
+    hosts: tuple[str, ...] = ()
+    allowed_origins: tuple[str, ...] = ()
     page = ""
     assets = {}
 
-    def log_message(self, fmt, *args):
+    def log_message(self, format, *args):  # noqa: A002 - the base class names it
         if self.server.verbose:
-            sys.stderr.write("task-calendar: %s\n" % (fmt % args))
+            sys.stderr.write("task-calendar: %s\n" % (format % args))
 
     def reply(self, code, payload, ctype="application/json; charset=utf-8"):
         body = (
@@ -668,7 +673,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.end_headers()
             self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+        except (BrokenPipeError, ConnectionResetError, *TIMEOUTS):
             # Navigation can disconnect an obsolete read.
             return
 
@@ -713,7 +718,7 @@ class Handler(BaseHTTPRequestHandler):
             raise Refused("Content-Type must be application/json")
         try:
             raw = self.rfile.read(length)
-        except TimeoutError:
+        except TIMEOUTS:
             raise Refused("request body timed out") from None
         if len(raw) != length:
             raise Refused("incomplete request body")
@@ -768,7 +773,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.flush()
                 if self.server.stopping.wait(self.server.session_tick):
                     break
-        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+        except (BrokenPipeError, ConnectionResetError, *TIMEOUTS):
             pass
         finally:
             self.server.session_closed()

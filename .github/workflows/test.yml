@@ -20,12 +20,15 @@ jobs:
           python-version: "3.x"
 
       # Pinned: a new release must not fail a commit that changed nothing.
-      - name: Install ruff
-        run: pip install ruff==0.17.6
+      - name: Install ruff and ty
+        run: pip install ruff==0.17.6 ty==1.5.0
 
-      # Rules and target live in pyproject.toml; `github` annotates the diff.
+      # Rules and targets live in ruff.toml and ty.toml; `github` annotates the diff.
       - name: Lint
         run: ruff check --output-format github .
+
+      - name: Type check
+        run: ty check --output-format github
 
   server:
     name: server (${{ matrix.python-version }})

@@ -110,6 +110,19 @@ class BrowserLifecycleTests(unittest.TestCase):
         self.assertEqual(self.server.sessions, 0)
         self.assertIsNone(self.server.idle_since)
 
+    def test_a_stalled_request_body_is_refused(self):
+        connection = HTTPConnection("127.0.0.1", self.port, timeout=2)
+        self.addCleanup(connection.close)
+        with patch.object(self.server.RequestHandlerClass, "timeout", 0.1):
+            connection.request("POST", "/api/tasks", "{", {
+                "X-Task-Calendar-Token": "lifetime-test",
+                "Content-Type": "application/json",
+                "Content-Length": "50",
+            })
+            response = connection.getresponse()
+            self.assertEqual(response.status, 400)
+            self.assertIn(b"request body timed out", response.read())
+
     def test_closing_browser_waits_for_an_inflight_task_write(self):
         tab = self.tab()
         started, release = threading.Event(), threading.Event()

@@ -262,7 +262,8 @@ cyan creation, and magenta repeat settings.
 | `task_calendar.py` | HTTP server, validation, filtering, and recurrence |
 | `web/` | HTML, CSS, and browser script |
 | `tests/` | Python, HTTP, and browser regression suites |
-| `pyproject.toml` | Lint configuration; no package or build backend |
+| `ruff.toml` | Lint configuration |
+| `ty.toml` | Type-check configuration |
 
 ## Tests
 
@@ -273,6 +274,7 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 bash tests/test-task-calendar.sh
 node --test tests/test-web.mjs
 ruff check .
+ty check
 ```
 
 Python tests cover validation, recurrence quirks, filtering, write failures, and
@@ -283,4 +285,4 @@ views, gestures, filters, suggestions, URL state, focus, and request ordering.
 Fixtures use invented tasks; no suite reads the user's database.
 
 The shell and Node suites report TAP; shell failures include recorded CLI calls.
-Ruff checks the Python 3.9 target and is needed only for development.
+Ruff and ty check the Python 3.9 target and are needed only for development.
