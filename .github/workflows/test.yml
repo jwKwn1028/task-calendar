@@ -21,7 +21,7 @@ jobs:
 
       # Pinned: a new release must not fail a commit that changed nothing.
       - name: Install ruff
-        run: pip install ruff==0.15.22
+        run: pip install ruff==0.17.6
 
       # Rules and target live in pyproject.toml; `github` annotates the diff.
       - name: Lint

@@ -1,0 +1,13 @@
+# Rules stay at ty's defaults: every diagnostic is an error or a warning, and both exit 1.
+
+[environment]
+# The floor the README states and CI runs; unset, ty would assume the newest Python.
+# ty's bundled stubs start at 3.10, so newer syntax and 3.11+ APIs are reported here but
+# an API added in 3.10 is not. The 3.9 CI job is what catches those.
+python-version = "3.9"
+
+[src]
+include = [
+    "**/*.py",                       # "." matches no files here, and still passes
+    "task-calendar",                 # the launcher has no .py suffix
+]
